@@ -212,6 +212,7 @@ export interface WorkItem {
   isActive?: boolean;
   activeRunId?: string | null;
   executionHealth?: 'start-failed';
+  outcomeSummary?: import('../../shared/work-outcome').WorkOutcomeSummary | null;
   queuedAt?: number | null;
   currentRunStartedAt?: number | null;
   lastRunId?: string | null;

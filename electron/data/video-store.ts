@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { videoOutputSchema, videoOutputExtension, type VideoOutput } from '../../src/shared/video-media'
 import type { ResultSaveIntent } from '../../src/shared/result-files'
-import { assertVideoJobUpdate, localVideoAssetSchema, localVideoJobSchema, videoLocalIdSchema, videoOutputAssetId, videoScopeSchema,
+import { assertVideoJobUpdate, localVideoAssetSchema, localVideoJobSchema, persistedLocalVideoJobSchema, videoLocalIdSchema, videoOutputAssetId, videoScopeSchema,
   type LocalVideoAsset, type LocalVideoJob, type VideoAssetState, type VideoScope, type VideoStorePort } from '../domain/video-media'
 import { storedVideoName } from '../domain/media-result-naming'
 import { encodeTaskScopeSegment, ScopePath, type TaskOwnerScope } from './scope-path'
@@ -41,7 +41,7 @@ export class VideoStore implements VideoStorePort {
   }
 
   private async job(scope: VideoScope, taskId: string, jobId: string): Promise<LocalVideoJob | null> {
-    const job = await this.files.json(this.file(scope, taskId, 'jobs', jobId), localVideoJobSchema)
+    const job = await this.files.json(this.file(scope, taskId, 'jobs', jobId), persistedLocalVideoJobSchema)
     if (job) {
       this.assertScope(job.scope, scope)
       if (job.jobId !== jobId || job.taskId !== taskId) throw new VideoPersistenceError('Video job identity differs from manifest.')
@@ -77,12 +77,45 @@ export class VideoStore implements VideoStorePort {
   }
   async listJobs(scope: VideoScope, taskId?: string): Promise<LocalVideoJob[]> { return this.locked(scope, () => this.jobs(scope, taskId)) }
 
+  private async hasClientRequestId(scope: VideoScope, currentTaskId: string, clientRequestId: string): Promise<boolean> {
+    if ((await this.jobs(scope, currentTaskId)).some(previous => previous.request.clientRequestId === clientRequestId)) return true
+    for (const id of await this.files.names(join(this.root(scope), 'tasks'))) {
+      if (id === currentTaskId || !videoLocalIdSchema.safeParse(id).success) continue
+      try {
+        if ((await this.jobs(scope, id)).some(previous => previous.request.clientRequestId === clientRequestId)) return true
+      } catch {
+        // Do not let an unrelated task's corrupt/unreadable manifest block a new task;
+        // still inspect readable JSON manifests to preserve clientRequestId uniqueness.
+        if (await this.rawTaskHasClientRequestId(scope, id, clientRequestId)) return true
+      }
+    }
+    return false
+  }
+
+  private async rawTaskHasClientRequestId(scope: VideoScope, taskId: string, clientRequestId: string): Promise<boolean> {
+    const directory = join(this.task(scope, taskId), 'jobs')
+    let names: string[]
+    try { names = await this.files.names(directory) } catch { return false }
+    for (const name of names) {
+      if (!/^[A-Za-z0-9_-]{1,128}\.json$/.test(name)) continue
+      try {
+        const raw = JSON.parse((await this.files.bytes(join(directory, name))).toString('utf8')) as unknown
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const request = (raw as { request?: unknown }).request
+          if (request && typeof request === 'object' && !Array.isArray(request) &&
+            (request as { clientRequestId?: unknown }).clientRequestId === clientRequestId) return true
+        }
+      } catch { /* Preserve unrelated evidence without blocking other tasks. */ }
+    }
+    return false
+  }
+
   async createJob(scope: VideoScope, value: LocalVideoJob): Promise<void> {
     const job = localVideoJobSchema.parse(value)
     this.assertScope(job.scope, scope)
     if (job.submission !== 'NOT_SENT' || job.saveStatus !== 'PENDING') throw new VideoPersistenceError('New video jobs must be unsubmitted.')
     await this.locked(scope, async () => {
-      if (await this.job(scope, job.taskId, job.jobId) || (await this.jobs(scope)).some(previous => previous.request.clientRequestId === job.request.clientRequestId)) {
+      if (await this.job(scope, job.taskId, job.jobId) || await this.hasClientRequestId(scope, job.taskId, job.request.clientRequestId)) {
         throw new VideoPersistenceError('Video job or client request ID already exists.')
       }
       await this.files.writeJson(this.file(scope, job.taskId, 'jobs', job.jobId), job)

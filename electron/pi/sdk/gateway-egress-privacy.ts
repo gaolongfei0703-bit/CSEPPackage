@@ -698,6 +698,7 @@ export type PrivacyCandidate = Readonly<{
   end: number;
   source: 'rule' | 'ner' | 'column' | 'custom';
   score?: number;
+  field?: string;
 }>;
 export type PrivacyRecognizer<Context = unknown> = (text: string, context?: Context) => readonly PrivacyCandidate[] | undefined;
 
@@ -880,6 +881,60 @@ export function isCoarseLocationCell(field: string | undefined, value: string): 
     !/(?:街道|大道|公路|路|街|巷|弄|小区|社区|公寓|花园|门牌|楼|室|单元|\bstreet\b|\broad\b|\bavenue\b)/iu.test(clean);
 }
 
+// Offline city stems from Administrative-divisions-of-China/dist/cities.json (市 entries only),
+// plus the four municipalities. Only complete administrative names are recognized.
+const administrativeCities = new Set(`北京 天津 上海 重庆
+石家庄 唐山 秦皇岛 邯郸 邢台 保定 张家口 承德 沧州 廊坊 衡水
+太原 大同 阳泉 长治 晋城 朔州 晋中 运城 忻州 临汾 吕梁
+呼和浩特 包头 乌海 赤峰 通辽 鄂尔多斯 呼伦贝尔 巴彦淖尔 乌兰察布
+沈阳 大连 鞍山 抚顺 本溪 丹东 锦州 营口 阜新 辽阳 盘锦 铁岭 朝阳 葫芦岛
+长春 吉林 四平 辽源 通化 白山 松原 白城
+哈尔滨 齐齐哈尔 鸡西 鹤岗 双鸭山 大庆 伊春 佳木斯 七台河 牡丹江 黑河 绥化
+南京 无锡 徐州 常州 苏州 南通 连云港 淮安 盐城 扬州 镇江 泰州 宿迁
+杭州 宁波 温州 嘉兴 湖州 绍兴 金华 衢州 舟山 台州 丽水
+合肥 芜湖 蚌埠 淮南 马鞍山 淮北 铜陵 安庆 黄山 滁州 阜阳 宿州 六安 亳州 池州 宣城
+福州 厦门 莆田 三明 泉州 漳州 南平 龙岩 宁德
+南昌 景德镇 萍乡 九江 新余 鹰潭 赣州 吉安 宜春 抚州 上饶
+济南 青岛 淄博 枣庄 东营 烟台 潍坊 济宁 泰安 威海 日照 临沂 德州 聊城 滨州 菏泽
+郑州 开封 洛阳 平顶山 安阳 鹤壁 新乡 焦作 濮阳 许昌 漯河 三门峡 南阳 商丘 信阳 周口 驻马店
+武汉 黄石 十堰 宜昌 襄阳 鄂州 荆门 孝感 荆州 黄冈 咸宁 随州
+长沙 株洲 湘潭 衡阳 邵阳 岳阳 常德 张家界 益阳 郴州 永州 怀化 娄底
+广州 韶关 深圳 珠海 汕头 佛山 江门 湛江 茂名 肇庆 惠州 梅州 汕尾 河源 阳江 清远 东莞 中山 潮州 揭阳 云浮
+南宁 柳州 桂林 梧州 北海 防城港 钦州 贵港 玉林 百色 贺州 河池 来宾 崇左
+海口 三亚 三沙 儋州
+成都 自贡 攀枝花 泸州 德阳 绵阳 广元 遂宁 内江 乐山 南充 眉山 宜宾 广安 达州 雅安 巴中 资阳
+贵阳 六盘水 遵义 安顺 毕节 铜仁
+昆明 曲靖 玉溪 保山 昭通 丽江 普洱 临沧
+拉萨 日喀则 昌都 林芝 山南 那曲
+西安 铜川 宝鸡 咸阳 渭南 延安 汉中 榆林 安康 商洛
+兰州 嘉峪关 金昌 白银 天水 武威 张掖 平凉 酒泉 庆阳 定西 陇南
+西宁 海东 银川 石嘴山 吴忠 固原 中卫 乌鲁木齐 克拉玛依 吐鲁番 哈密`.split(/\s+/u));
+const administrativeProvinces = new Set('河北 山西 辽宁 吉林 黑龙江 江苏 浙江 安徽 福建 江西 山东 河南 湖北 湖南 广东 海南 四川 贵州 云南 陕西 甘肃 青海 台湾'.split(' '));
+const administrativeRegions = ['内蒙古自治区', '广西壮族自治区', '西藏自治区', '宁夏回族自治区', '新疆维吾尔自治区', '香港特别行政区', '澳门特别行政区'];
+const administrativeNames = [...Array.from(administrativeCities, name => `${name}市`),
+  ...Array.from(administrativeProvinces, name => `${name}省`), ...administrativeRegions];
+const administrationByInitial = new Map<string, Array<{ name: string; stemLength: number }>>();
+for (const name of administrativeNames) {
+  const names = administrationByInitial.get(name[0]) ?? [];
+  const stemLength = name.replace(/(?:壮族自治区|回族自治区|维吾尔自治区|特别行政区|自治区|[市省])$/u, '').length;
+  names.push({ name, stemLength });
+  administrationByInitial.set(name[0], names);
+}
+const personLabel = /(?:姓名|联系人|收件人|收货人|经办人|负责人|(?:^|[^\w])(?:name|(?:full|real|contact|recipient|customer)[ _-]?name))[\t ]*["']?[\t ]*[:：=][\t ]*["']?[\t ]*$/iu;
+const isExplicitPersonField = (field?: string) => !!field &&
+  (columnPrivacyKind(field) === 'person' || /^(?:name|联系人|收件人|收货人|经办人|负责人)$/u.test(normalizedKey(field.trim())));
+
+function isAdministrativePersonFalsePositive(text: string, start: number, end: number, field?: string): boolean {
+  if (isExplicitPersonField(field) || personLabel.test(text.slice(Math.max(0, start - 48), start))) return false;
+  // Do not match a partial stem, a bare name, or a prefix of a common non-administrative word.
+  // Match the stem or the full name; the suffix must exist in the original context.
+  return (administrationByInitial.get(text[start]) ?? []).some(({ name, stemLength }) => {
+    const after = text[start + name.length] ?? '';
+    return (end - start === stemLength || end - start === name.length) && text.startsWith(name, start) &&
+      !(name.endsWith('市') && /[场值井盈净售]/u.test(after)) && !(name.endsWith('省') && after === '份');
+  });
+}
+
 const organizationNameEnding = /(?:公司|集团|银行|有限合伙|事务所|委员会|协会|学校|医院|分店|分行|工作室|大学|研究院|中心)$/u;
 
 function conflictsWithPrivacyColumn(kind: Kind, value: string, field?: string): boolean {
@@ -887,7 +942,8 @@ function conflictsWithPrivacyColumn(kind: Kind, value: string, field?: string): 
   return (field !== undefined && isPrivacyBusinessField(field)) ||
     (kind === 'address' && isCoarseLocationCell(field, value)) ||
     (declared !== undefined && declared !== kind) ||
-    (kind === 'person' && organizationNameEnding.test(fold(value).trim()));
+    (kind === 'person' && (organizationNameEnding.test(fold(value).trim()) ||
+      isAdministrativePersonFalsePositive(value.trim(), 0, value.trim().length, field)));
 }
 
 /** In a promoted column, a different shape alone is not a reason to leave a value exposed. */
@@ -922,7 +978,8 @@ export function inferPrivacyColumnKind(cells: readonly ColumnEvidenceCell[], thr
     const declared = columnPrivacyKind(cell.field);
     const left = cell.start + cell.value.length - cell.value.trimStart().length;
     const right = cell.start + cell.value.trimEnd().length;
-    const labels = new Set((spans(cell.source) ?? []).flatMap(([a, b, kind]) => a === left && b === right ? [kind] : []));
+    const labels = new Set((spans(cell.source) ?? []).flatMap(([a, b, kind]) => a === left && b === right &&
+      !(kind === 'person' && isAdministrativePersonFalsePositive(cell.source, a, b, cell.field)) ? [kind] : []));
     if (declared && compatiblePrivacyColumnValue(declared, cell.value)) labels.add(declared);
     if (compatiblePrivacyColumnValue('email', cell.value)) labels.add('email');
     if (labels.size > 1) return;
@@ -1164,7 +1221,8 @@ function originalForMerge(text: string, lookup: (alias: string) => { raw: string
 // remain visible; do not infer sensitivity from street syntax or surrounding words.
 const addressRegionHead = new RegExp(String.raw`^\s*${standalonePrefix}`, 'u');
 
-function checkPrivacyCandidates(text: string, candidates: readonly PrivacyCandidate[], maskAddress: boolean): PrivacyCandidate[] {
+function checkPrivacyCandidates(text: string, candidates: readonly PrivacyCandidate[], maskAddress: boolean,
+  fields?: readonly PrivacyFieldSpan[]): PrivacyCandidate[] {
   const eligibleForNer = smartTextEligible(clientPrivacyNerInput(text));
   if (!eligibleForNer && !candidates.some(candidate => candidate.source === 'column')) return [];
   const code = smartCodeRanges(text);
@@ -1177,6 +1235,8 @@ function checkPrivacyCandidates(text: string, candidates: readonly PrivacyCandid
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > text.length ||
         !kinds.includes(kind) || /[\uDC00-\uDFFF]/.test(text.charAt(start)) || /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) continue;
     if ((kind === 'address' && !maskAddress) || code.some(([left, right]) => start < right && left < end)) continue;
+    if (kind === 'person' && candidate.source === 'ner' && isAdministrativePersonFalsePositive(text, start, end,
+      candidate.field ?? fields?.find(field => field.start <= start && end <= field.end)?.field)) continue;
     const region = kind === 'address' ? addressRegionHead.exec(view.slice(start, end))![0].length : 0;
     let cursor = start + region;
     // Do not re-encode an existing alias; cover the candidate on both sides of it.
@@ -1202,10 +1262,10 @@ function checkPrivacyCandidates(text: string, candidates: readonly PrivacyCandid
 // Keep rule edits as the baseline during migration. New recognizers only supply candidates.
 function resolvePrivacyEdits(input: string, rules: readonly PrivacyEdit[], matches: readonly PrivacyMatch[],
   enabled: ReadonlySet<Kind>, maskAddress: boolean, replace: (candidate: PrivacyCandidate, raw: string) => string,
-  onSupersede: (kind: Kind, count: number) => void): PrivacyEdit[] {
+  onSupersede: (kind: Kind, count: number) => void, fields?: readonly PrivacyFieldSpan[]): PrivacyEdit[] {
   const edits = [...rules];
   const candidates = matches.map(normalizePrivacyCandidate).filter(match => enabled.has(match.kind));
-  for (const candidate of checkPrivacyCandidates(input, candidates, maskAddress)) {
+  for (const candidate of checkPrivacyCandidates(input, candidates, maskAddress, fields)) {
     const { start, end, kind } = candidate;
     const add = (left: number, right: number) => {
       if (left >= right) return false;
@@ -2178,7 +2238,8 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       const candidates = smart(input, leaf);
       if (!candidates?.length) return text;
       const edits = resolvePrivacyEdits(input, rules, candidates, enabled, maskAddress,
-        ({ kind }, raw) => token(kind, raw), (kind, count) => { masked[kind] -= count; });
+        ({ kind }, raw) => token(kind, raw), (kind, count) => { masked[kind] -= count; },
+        sourceFields?.text === input ? sourceFields.fields : undefined);
       if (!edits.length) return text;
       let cursor = 0, maskedText = '';
       for (const { start, end, alias } of edits.sort((a, b) => a.start - b.start)) {

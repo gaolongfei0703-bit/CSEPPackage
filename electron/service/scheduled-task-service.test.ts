@@ -1011,7 +1011,8 @@ test('scheduled plans reject unknown operation tools and can replace an invalid 
   await assert.rejects(h.service.confirm(created.id, created.revision), /未注册的业务工具/)
   tool = sql
   const repaired = await h.service.plan(created.id, created.revision)
-  assert.equal(repaired.plan?.completionRequirements?.[0]?.tool, sql)
+  const repairedFirst = repaired.plan?.completionRequirements?.[0]
+  assert.equal(repairedFirst && 'tool' in repairedFirst ? repairedFirst.tool : undefined, sql)
   assert.equal((await h.service.confirm(repaired.id, repaired.revision)).enabled, true)
 })
 

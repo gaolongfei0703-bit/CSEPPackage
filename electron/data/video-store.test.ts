@@ -9,7 +9,7 @@ import { MOCK_VIDEO_BYTES, MOCK_VIDEO_SHA256 } from './mock-video-media-gateway'
 import { VideoStore } from './video-store'
 import { VideoFiles, videoSha256 } from './video-files'
 import { ScopePath, encodeTaskScopeSegment } from './scope-path'
-import type { LocalVideoJob, VideoScope } from '../domain/video-media'
+import { videoSubmissionRejected, type LocalVideoJob, type VideoScope } from '../domain/video-media'
 import type { VideoOutput } from '../../src/shared/video-media'
 import { ResultArchiveStore, localArchiveDay, type GeneratedMediaOutput } from './result-archive-store'
 
@@ -479,4 +479,116 @@ it('preserves unknown upstream video containers as hash-verified opaque exports 
   const reopened = new VideoStore(f.root)
   assert.equal((await reopened.getAsset(scope, 'task-a', 'job-a', opaque.outputId))?.output.mimeType, 'video/quicktime')
   assert.deepEqual(await reopened.readAsset(scope, 'task-a', 'job-a', opaque.outputId), MOCK_VIDEO_BYTES)
+})
+
+describe('VideoStore legacy compatibility and cross-task isolation', () => {
+  it('reads legacy video manifests whose failure details lack code and use submitted submissionState', async () => {
+    const f = await fixture(false)
+    const file = join(f.task, 'jobs', 'job-a.json')
+    const legacy = {
+      ...f.job,
+      submission: 'MAYBE_SENT',
+      trackingStatus: 'INTERRUPTED',
+      error: 'SUBMISSION_UNKNOWN',
+      failure: {
+        stage: 'video-submit',
+        submissionState: 'submitted',
+        billingState: 'unknown',
+        httpStatus: 502,
+        message: 'Upstream returned an ambiguous response',
+      },
+      submissionFailure: {
+        stage: 'submit',
+        submissionState: 'submitted',
+      },
+    }
+    await writeFile(file, JSON.stringify(legacy))
+
+    const reopened = new VideoStore(f.root)
+    const restored = await reopened.getJob(scope, 'task-a', 'job-a')
+    assert.ok(restored)
+    assert.equal(restored.failure?.code, 'SUBMISSION_UNKNOWN')
+    assert.equal(restored.failure?.stage, 'video-submit')
+    assert.equal(restored.failure?.submissionState, undefined)
+    assert.equal(restored.failure?.billingState, 'unknown')
+    assert.equal(restored.failure?.httpStatus, 502)
+    assert.equal(restored.submissionFailure?.code, 'SUBMISSION_UNKNOWN')
+    assert.equal(restored.submissionFailure?.stage, 'video-submit')
+    assert.equal(restored.submissionFailure?.submissionState, undefined)
+    assert.equal(videoSubmissionRejected(restored), false)
+    assert.deepEqual(await reopened.listJobs(scope, 'task-a'), [restored])
+    assert.deepEqual(await reopened.listJobs(scope), [restored])
+
+    // Subsequent updates rewrite cleanly under the strict schema.
+    const updated = await reopened.updateJob(scope, 'task-a', 'job-a', job => ({ ...job, trackingStatus: 'STOPPED' }))
+    assert.equal(updated.trackingStatus, 'STOPPED')
+    assert.equal(updated.failure?.code, 'SUBMISSION_UNKNOWN')
+    assert.equal(updated.failure?.submissionState, undefined)
+  })
+
+  it('preserves proven not_submitted rejection while filling missing legacy failure codes and rejecting corrupt failure shapes', async () => {
+    const f = await fixture(false)
+    const file = join(f.task, 'jobs', 'job-a.json')
+    await writeFile(file, JSON.stringify({
+      ...f.job,
+      submission: 'MAYBE_SENT',
+      trackingStatus: 'STOPPED',
+      error: null,
+      failure: {
+        stage: 'video-submit',
+        businessCode: 'INVALID_PARAMETER',
+        submissionState: 'not_submitted',
+        billingState: 'not_reserved',
+      },
+    }))
+    const restored = await new VideoStore(f.root).getJob(scope, 'task-a', 'job-a')
+    assert.ok(restored)
+    assert.equal(restored.failure?.code, 'INVALID_PARAMETER')
+    assert.equal(restored.failure?.submissionState, 'not_submitted')
+    assert.equal(videoSubmissionRejected(restored), true)
+
+    await writeFile(file, JSON.stringify({
+      ...f.job,
+      submission: 'MAYBE_SENT',
+      error: null,
+      failure: {
+        submissionState: 'unknown',
+      },
+    }))
+    const fallback = await new VideoStore(f.root).getJob(scope, 'task-a', 'job-a')
+    assert.ok(fallback)
+    assert.equal(fallback.failure?.code, 'MEDIA_FAILED')
+    assert.equal(fallback.failure?.stage, 'video-submit')
+    assert.equal(fallback.failure?.submissionState, undefined)
+
+    for (const badFailure of ['corrupt', 42, { stage: 'unknown-stage' }, { stage: 'video-submit', submissionState: 'bogus' }]) {
+      await writeFile(file, JSON.stringify({ ...f.job, failure: badFailure }))
+      await assert.rejects(new VideoStore(f.root).getJob(scope, 'task-a', 'job-a'), /Invalid video manifest/)
+    }
+  })
+
+  it('isolates task-scoped reads and new job creation from corrupted manifests in unrelated tasks', async () => {
+    const f = await fixture(false)
+    const brokenFile = join(f.task, 'jobs', 'job-a.json')
+    await writeFile(brokenFile, 'corrupt evidence')
+
+    const reopened = new VideoStore(f.root)
+    assert.deepEqual(await reopened.listJobs(scope, 'task-b'), [])
+    await assert.rejects(reopened.listJobs(scope, 'task-a'), /Invalid video manifest/)
+
+    const newJob = pending({
+      taskId: 'task-b',
+      jobId: 'job-b',
+      request: { ...f.job.request, clientRequestId: 'request-b' },
+    })
+    await reopened.createJob(scope, newJob)
+    assert.deepEqual(await reopened.listJobs(scope, 'task-b'), [newJob])
+
+    // Readable JSON with an invalid schema in an unrelated task still blocks duplicate clientRequestId reuse.
+    await writeFile(brokenFile, JSON.stringify({ ...f.job, failure: 'corrupt' }))
+    await assert.rejects(
+      reopened.createJob(scope, pending({ taskId: 'task-b', jobId: 'job-c', request: { ...f.job.request, clientRequestId: f.job.request.clientRequestId } })),
+      /already exists/,
+    )
+  })
 })

@@ -593,7 +593,7 @@ describe('submit_plan with the installed SDK and a local simulated gateway', () 
     const system = request.messages[0]!.content
     assert.match(system, /五个顶层字段必须返回.*其他顶层字段仅在本系统提示的补充协议明确允许时/)
     assert.match(system, /【定时编排补充协议】\n在五个必填顶层字段之外，按下方执行条件规则填写或省略 completionRequirements/)
-    assert.match(system, /纯本地任务.*省略此字段/)
+    assert.match(system, /纯本地任务[^。]+可省略，或显式列出 \{kind:"text"[^}]*\} 与 \{kind:"file"/u)
     assert.ok(system.includes(scheduledTriggerPlanningRules))
     assert.match(request.messages[1]!.content, /"scheduledContext": \{\s*"managedBy": "client",\s*"triggerConfigured": true,\s*"timezone": "Asia\/Shanghai",\s*"executionPhase": "after-trigger"/)
     assert.doesNotMatch(request.messages[1]!.content, /"scheduledAt"|"recurrence"/)
@@ -1026,10 +1026,10 @@ for (const scenario of ['thinking-stop', 'thinking-length', 'long-final', 'netwo
       assert.equal(requests.length, scenario === 'long-final' ? 1 : 2)
       for (const request of requests) {
         const system = request.messages.find(message => message.role === 'system')?.content ?? ''
-        assert.ok(system.startsWith('你运行在 Pi 中。'))
+        assert.ok(system.startsWith('当前任务在宇彤枢云中执行。'))
         assert.equal(system.split(ARRANGEMENT_PLANNER_RULES).length - 1, 1, `Unexpected system prompt: ${JSON.stringify(system)}`)
         assert.match(system, /可用工具：\n无/)
-        assert.match(system, /主要文档：.*README\.md/)
+        assert.doesNotMatch(system, /Pi documentation|Pi 文档|Main documentation:|主要文档：/u)
         assert.ok(system.includes(`当前工作目录：${root.replace(/\\/g, '/')}`))
         assert.doesNotMatch(system, /expert coding assistant|Current working directory:/)
         assert.equal(request.messages.filter(message => message.role === 'user' && message.content.startsWith('目前是自动编排的第一阶段')).length, 1)

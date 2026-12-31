@@ -165,9 +165,15 @@ export function matchDingTalkReadCommand(args: string[]): { path: string; fields
 export function matchDingTalkMessageSend(args: string[]): { group?: string; person?: string; action: '发送消息' | '发送文件' } | undefined {
   if (args[0] !== 'chat') return
   if (args[1] === 'message' && args[2] === 'send') {
-    const fields = readFlags(args.slice(3), ['--open-dingtalk-id', '--content'], ['--idempotency-key'])
-    if (fields) return { person: fields.get('--open-dingtalk-id'), action: '发送消息' }
-    return
+    const fields = readFlags(args.slice(3), [],
+      ['--open-dingtalk-id', '--user', '--group', '--conversation-id', '--content', '--text', '--msg-type', '--file', '--idempotency-key'],
+      ['--wait-delivery'])
+    if (!fields) return
+    const person = fields.get('--open-dingtalk-id') ?? fields.get('--user')
+    const group = fields.get('--group') ?? fields.get('--conversation-id')
+    if (!!person === !!group) return
+    const type = fields.get('--msg-type')
+    return { person, group, action: type === 'file' && fields.has('--file') ? '发送文件' : '发送消息' }
   }
   if (args[1] !== '+messages-send') return
   const fields = readFlags(args.slice(2), [], ['--text', '--file', '--identity', '--msg-type', '--group', '--open-dingtalk-id'],
@@ -199,10 +205,22 @@ function scheduledDingTalkReplayIdentity(input: string[], bindingRevision: strin
   return [bindingRevision, 'chat +messages-send', group ? 'group' : 'person', target, fields.get('--text')!]
 }
 
+function dingTalkLocalAttachmentPath(args: string[]): string | undefined {
+  const direct = scheduledDingTalkAttachmentPath(args)
+  if (direct) return direct
+  if (args[0] !== 'chat') return undefined
+  const flags = args[1] === 'message' && args[2] === 'send' ? args.slice(3)
+    : args[1] === '+messages-send' ? args.slice(2) : undefined
+  if (!flags) return undefined
+  const values = flags.flatMap((arg, index) => arg === '--file' ? [flags[index + 1]] : arg.startsWith('--file=') ? [arg.slice('--file='.length)] : [])
+  const value = values.length === 1 ? values[0]?.trim() : undefined
+  return value && !value.startsWith('--') ? value : undefined
+}
+
 export function describeScheduledDingTalkOperation(args: string[], bindingRevision?: string): ScheduledExternalOperation {
   const dingTalkAction = (Object.keys(scheduledDingTalkActionLabels) as (keyof typeof scheduledDingTalkActionLabels)[])
     .find(path => path.split(' ').every((part, index) => args[index] === part))
-  const localAttachmentPath = scheduledDingTalkAttachmentPath(args)
+  const localAttachmentPath = dingTalkLocalAttachmentPath(args)
   const description = { ...(dingTalkAction ? { dingTalkAction } : {}), ...(localAttachmentPath ? { localAttachmentPath } : {}) }
   if (dingTalkAction === 'aitable psql') {
     const withoutVerbose = args.filter((arg, index) => index < 2 || !/^--verbose(?:=|$)/i.test(arg))

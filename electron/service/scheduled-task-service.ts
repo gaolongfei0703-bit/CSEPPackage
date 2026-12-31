@@ -610,7 +610,7 @@ export class ScheduledTaskService {
     return requiredConnectors.length ? { ...work, requiredConnectors } : work
   }
   private async completionConnectorCatalog(scope: TaskOwnerScope, input: ScheduleInput, plan: NonNullable<ScheduledDefinition['plan']>): Promise<ScheduledConnectorCatalog | undefined> {
-    if (!input.localWorkspaceIdentity && plan.completionRequirements?.some(item => scheduledCompletionRemoteConnector(item.tool))) {
+    if (!input.localWorkspaceIdentity && plan.completionRequirements?.some(item => 'tool' in item && scheduledCompletionRemoteConnector(item.tool))) {
       return (await this.options.connectorSnapshot?.(scope, input.workDir))?.catalog
     }
   }

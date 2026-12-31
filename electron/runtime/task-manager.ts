@@ -73,6 +73,7 @@ function cloneTask(task: Task): Task {
     ...(task.localMediaReceipts ? { localMediaReceipts: structuredClone(task.localMediaReceipts) } : {}),
     ...(task.conversationFileDeliveries ? { conversationFileDeliveries: structuredClone(task.conversationFileDeliveries) } : {}),
     ...(task.externalFileReceipts ? { externalFileReceipts: structuredClone(task.externalFileReceipts) } : {}),
+    ...(task.outcomeSummary ? { outcomeSummary: structuredClone(task.outcomeSummary) } : {}),
     files: [...task.files], logs: task.logs.map(log => ({ ...log })) }
 }
 
@@ -545,6 +546,7 @@ export class TaskManager {
       nextTask.executionHealth = undefined
       nextTask.startFailureAt = null
       nextTask.error = null
+      nextTask.outcomeSummary = null
       nextTask.activeRunId = runId
       if (nextTask.scheduledOrigin) nextTask.scheduledAdmission = { runId, admittedAt: Date.now() }
       nextTask.queuedAt = Date.now()
@@ -627,6 +629,7 @@ export class TaskManager {
     runId: string,
     status: ClientTaskStatus,
     error?: string,
+    outcomeSummary?: import('../../src/shared/work-outcome').WorkOutcomeSummary | null,
   ): Promise<boolean> {
     await this.requireTask(taskId)
     let changed = false
@@ -637,6 +640,7 @@ export class TaskManager {
       task.status = status
       task.activeRunId = null
       task.error = error ?? null
+      task.outcomeSummary = outcomeSummary === undefined ? null : outcomeSummary ? structuredClone(outcomeSummary) : null
       task.lastRunId = runId
       task.lastRunStartedAt = task.currentRunStartedAt
       task.lastRunEndedAt = Date.now()
@@ -682,10 +686,12 @@ export class TaskManager {
         nextTask.executionHealth = undefined
         nextTask.startFailureAt = null
         nextTask.error = null
+        nextTask.outcomeSummary = null
         nextTask.completedAt = null
       }
       if (status === TaskStatus.PENDING) {
         nextTask.error = null
+        nextTask.outcomeSummary = null
         nextTask.completedAt = null
         nextTask.startedAt = null
         nextTask.executionHealth = undefined

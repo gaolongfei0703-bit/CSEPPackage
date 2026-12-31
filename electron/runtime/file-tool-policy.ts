@@ -32,7 +32,7 @@ export function runtimeOriginalFiles(policy: TaskToolPolicy | undefined, attachm
   const documentApproval = !conversation || policy?.confirmFileWrites ? '始终单独审批并保留备份' : policy?.fileAccess === 'local'
     ? '本轮无需再确认，仍保留备份' : '工作区内直接写回，区外每次都需确认，均保留备份'
   const catalog = editable.map(item => ({ name: item.displayName, path: `@original/${item.attachmentId}` }))
-  const rules = `【附件原件规则】只使用本轮清单中的原件标识，忽略历史清单。读附件用 conversation_attachment 的 read 或 xlsx 操作；本机脚本的 inputs[].path 使用 read 返回的 localInputRef 或 readOnlyPath，而不是原件标识。附件快照不可修改。仅在用户明确要求修改原件时且当前有绑定，才使用原件标识：纯文本用 edit 或 write 的 path。${approval}DOCX、XLSX、PPTX、PDF 只用 run_python 的 replaceOriginal 参数写回，${documentApproval}；不把原件标识传给 OfficeCLI，缺少参数时不要尝试绕过，未确认写回不声称已修改。有权限但未绑定、且用户要求覆盖时，只请用户重新选择目标原件；来源附件不必重传，不重试旧标识、猜路径或要求开启完全访问。`
+  const rules = `【附件原件规则】只使用本轮清单中的原件标识，忽略历史清单。读附件用 conversation_attachment 的 read 或 xlsx 操作；本机脚本的 inputs[].path 使用 read 返回的 readOnlyPath，而不是原件标识。附件快照不可修改。仅在用户明确要求修改原件时且当前有绑定，才使用原件标识：纯文本用 edit 或 write 的 path。${approval}DOCX、XLSX、PPTX、PDF 只用 run_python 的 replaceOriginal 参数写回，${documentApproval}；不把原件标识传给 OfficeCLI，缺少参数时不要尝试绕过，未确认写回不声称已修改。有权限但未绑定、且用户要求覆盖时，只请用户重新选择目标原件；来源附件不必重传，不重试旧标识、猜路径或要求开启完全访问。`
   const turnContext = attachments.length ? `【本轮附件原件】\n${JSON.stringify(catalog)}${editable.length
     ? '' : (policy && (!canRequestManagedFileWrite(policy) || policy.unattended)) ? '\n本轮权限不允许修改附件原件。' : '\n本轮未绑定可写回的附件原件。'}` : ''
   return {

@@ -15,7 +15,7 @@ import type { BrowserHandoffDetection } from '../domain/browser-handoff'
 import { ToolApprovals } from './run-approvals'
 import { NATIVE_FIXTURE_EXTERNAL_WRITE } from '../../src/shared/tool-approval'
 import { PiTaskWorker, type PiTaskWorkerOptions } from '../pi/sdk/pi-task-worker'
-import { TaskRunStore, type TaskRunStorePort } from '../data/task-run-store'
+import { TaskRunStore, type TaskRunOutcome, type TaskRunStorePort } from '../data/task-run-store'
 import { ConversationArtifactStore } from '../data/conversation-artifact-store'
 import type { ConversationArtifactStorePort } from '../domain/conversation-artifacts'
 import type { TaskManager } from './task-manager'
@@ -24,6 +24,9 @@ import { ScopedScriptJobs } from './scoped-script-jobs'
 import { ConversationExecutor, type ConversationExecutorOptions } from './conversation-executor'
 import { RunQueue } from './run-queue'
 import { EventPipeline } from './run-events'
+import { retryFinalization } from './finalization-retry'
+import { externalOutcomeUncertainCode } from '../domain/arrangement-delivery'
+import { workOutcomeLabel, type WorkOutcomeSummary } from '../../src/shared/work-outcome'
 import { createRunCompletion, WorkerRegistry } from './run-workers'
 import { cleanupRun } from './run-cleanup'
 import type {
@@ -39,7 +42,7 @@ import { redactText } from '../common/redact'
 import { logger } from '../common/logger'
 import { AppError } from '../errors/app-error'
 import { runtimeFeedback, runtimeFailureEvent, sanitizeRuntimeErrorEvent } from '../errors/runtime-feedback'
-import { formatRuntimeRetryMessage, runtimeFailureNoticeSchema, selectRuntimeRetryData } from '../../src/shared/runtime-feedback'
+import { formatRuntimeRetryMessage, RUNTIME_FAILURE_MESSAGES, runtimeFailureNoticeSchema, selectRuntimeRetryData } from '../../src/shared/runtime-feedback'
 import { scriptExportIssueSchema, scriptExportMessages, selectToolDisplayOutcome } from '../../src/shared/arrangement-tool-progress'
 import { ORIGINAL_DOCUMENT_REPLACE_TOOL, RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../src/shared/python-tool'
 import type { WorkPlanStorePort } from '../data/work-plan-store'
@@ -1402,13 +1405,22 @@ export class TaskRuntime {
         }
       }
       await this.events.drain(taskId)
-      if (scope && this.arrangementCheckpointStore) await this.saveArrangementCheckpoint(scope, taskId, plan.planHash, null, result.state, runId)
+      let checkpointSaveFailed = false
+      if (scope && this.arrangementCheckpointStore) {
+        try {
+          await retryFinalization(() => this.saveArrangementCheckpoint(scope, taskId, plan.planHash, null, result.state, runId))
+        } catch (cause) {
+          checkpointSaveFailed = true
+          log.warn('arrangement final checkpoint save failed after retries', { taskId, runId,
+            error: cause instanceof Error ? cause.message : String(cause) })
+        }
+      }
       const arrangementOutput = this.arrangementOutput(plan, result.state)
       if (arrangementOutput) this.reportMonitorOutput({ taskId, runId, content: arrangementOutput, completeness: result.status === 'completed' ? 'complete' : 'partial' })
       const activeArrangement = this.activeArrangements.get(taskId)
       const control = activeArrangement?.runId === runId ? activeArrangement.control : 'none'
-      const error = control === 'cancel' ? activeArrangement?.controlReason : result.error
-      const outcome = control === 'cancel'
+      let error = control === 'cancel' ? activeArrangement?.controlReason : result.error
+      let outcome: TaskRunOutcome = control === 'cancel'
         ? 'cancelled'
         : control === 'interrupt'
           ? 'interrupted'
@@ -1421,24 +1433,102 @@ export class TaskRuntime {
                 : result.status === 'stopped' || result.status === 'waiting-user' || result.status === 'waiting-employee'
                   ? 'stopped'
                   : 'failed'
+      const completedNodes = result.state.nodes.filter(node => node.status === 'completed').length
+      const totalNodes = result.state.nodes.length
+      const acceptedFiles = result.state.nodes.reduce((sum, node) => sum + (node.delivery?.finalFiles.length ?? 0), 0)
+      const hasUncertainNode = result.state.nodes.some(node => node.delivery?.executionBlocker?.code === externalOutcomeUncertainCode)
+      const executionSucceeded = control === 'none' && result.status === 'completed'
+      let saveError = checkpointSaveFailed && executionSucceeded
+
       if (parentCreated && scope && this.taskRunStore) {
-        await this.taskRunStore.finish(scope, taskId, runId, outcome, error)
+        try {
+          const changed = await retryFinalization(() => this.taskRunStore!.finish(scope, taskId, runId, outcome, error))
+          const persisted = changed ? null : await this.taskRunStore.get(scope, taskId, runId)
+          if (persisted && persisted.outcome !== 'running') {
+            outcome = persisted.outcome
+            error = persisted.error ?? undefined
+          }
+        } catch (cause) {
+          log.warn('arrangement parent run finish failed after retries', { taskId, runId,
+            error: cause instanceof Error ? cause.message : String(cause) })
+          const persisted = await this.taskRunStore.get(scope, taskId, runId).catch(() => null)
+          if (persisted && persisted.outcome !== 'running') {
+            outcome = persisted.outcome
+            error = persisted.error ?? undefined
+          } else if (control === 'none') {
+            if (executionSucceeded) saveError = true
+            outcome = 'failed'
+            error = RUNTIME_FAILURE_MESSAGES.STORAGE_FAILED
+          }
+        }
       }
+
+      const hasArtifacts = acceptedFiles > 0 || Boolean(arrangementOutput?.trim())
+      let outcomeSummary: WorkOutcomeSummary | null = null
+      if (saveError) {
+        outcomeSummary = {
+          state: 'save-error',
+          label: workOutcomeLabel('save-error', hasArtifacts || completedNodes > 0),
+          detail: acceptedFiles > 0
+            ? `全部 ${completedNodes}/${totalNodes} 个节点已完成并保留 ${acceptedFiles} 个已验收文件，但最终状态保存异常；请先核对成果再决定是否重试。`
+            : `全部 ${completedNodes}/${totalNodes} 个节点已完成，但最终状态保存异常；请先核对成果再决定是否重试。`,
+          hasArtifacts: hasArtifacts || completedNodes > 0,
+          completedSteps: completedNodes,
+          totalSteps: totalNodes,
+          persistenceIssue: true,
+        }
+      } else if (outcome === 'completed') {
+        outcomeSummary = {
+          state: 'completed',
+          label: workOutcomeLabel('completed', hasArtifacts),
+          hasArtifacts,
+          completedSteps: completedNodes,
+          totalSteps: totalNodes,
+        }
+      } else if (outcome === 'failed') {
+        if (hasUncertainNode) {
+          outcomeSummary = {
+            state: 'needs-verification',
+            label: workOutcomeLabel('needs-verification', hasArtifacts),
+            detail: acceptedFiles > 0
+              ? `已保留 ${acceptedFiles} 个验收文件，部分外部操作结果待核实，请先核实后再决定是否重试。`
+              : '部分外部操作结果待核实，请先核实后再决定是否重试。',
+            hasArtifacts,
+            completedSteps: completedNodes,
+            totalSteps: totalNodes,
+          }
+        } else if (completedNodes > 0 || acceptedFiles > 0) {
+          outcomeSummary = {
+            state: 'partial',
+            label: workOutcomeLabel('partial', hasArtifacts),
+            detail: acceptedFiles > 0
+              ? `已完成 ${completedNodes}/${totalNodes} 个步骤并保留 ${acceptedFiles} 个验收文件，其余步骤未完成。`
+              : `已完成 ${completedNodes}/${totalNodes} 个步骤，其余步骤未完成。`,
+            hasArtifacts,
+            completedSteps: completedNodes,
+            totalSteps: totalNodes,
+          }
+        } else {
+          outcomeSummary = {
+            state: 'failed',
+            label: workOutcomeLabel('failed', false),
+            ...(error ? { detail: error } : {}),
+            hasArtifacts: false,
+            completedSteps: completedNodes,
+            totalSteps: totalNodes,
+          }
+        }
+      }
+
       if (activeArrangement?.runId === runId) {
-        const status = control === 'cancel'
+        const status = outcome === 'cancelled' || outcome === 'stopped'
           ? TaskStatus.PAUSED
-          : control === 'interrupt'
+          : outcome === 'interrupted'
             ? TaskStatus.INTERRUPTED
-            : control === 'pause' || control === 'stop'
-              ? TaskStatus.PAUSED
-              : result.status === 'interrupted'
-                ? TaskStatus.INTERRUPTED
-                : result.status === 'stopped' || result.status === 'waiting-user' || result.status === 'waiting-employee'
-                  ? TaskStatus.PAUSED
-                  : result.status === 'completed'
-                    ? TaskStatus.COMPLETED
-                    : TaskStatus.FAILED
-        await this.taskManager.settleTaskRun(taskId, runId, status, error)
+            : outcome === 'completed'
+              ? TaskStatus.COMPLETED
+              : TaskStatus.FAILED
+        await retryFinalization(() => this.taskManager.settleTaskRun(taskId, runId, status, error, outcomeSummary))
         if (control === 'none' && error && scope && (outcome === 'failed' || result.state.nodes.some(node => node.status === 'failed'))) {
           this.notifyRunFailure(runtimeFailureEvent({ taskId, runId, subscriptionId: queued.subscriptionId, owner: scope }, new Error(error)))
         }

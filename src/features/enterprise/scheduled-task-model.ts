@@ -3,6 +3,8 @@ import { scheduledManualRetryQueuedCode } from '../../shared/scheduled-tasks'
 import { scheduledOperationRows, scheduledSendProblems } from '../../shared/scheduled-operation-outcome'
 import { scheduledWechatSubmittedCode } from '../../shared/scheduled-wechat-delivery'
 import { scheduledOperationSubmittedCode } from '../../shared/scheduled-assessment'
+import { resolveScheduledOutcome, type WorkOutcomeSummary } from '../../shared/work-outcome'
+import type { ArrangementExecutionSnapshot } from '../../shared/types'
 export { scheduledFollowupFilePermission } from '../../shared/scheduled-tasks'
 import { scheduledRunNowRestriction, scheduledRunRecordedAt, scheduledTaskStateLabels, terminalScheduledRuns, type ScheduledTaskState } from '../../shared/scheduled-task-state'
 import type { ScheduledFollowup } from '../../shared/scheduled-output-requirements'
@@ -77,6 +79,14 @@ export const RUN_LABELS: Record<ScheduledRunStatus, string> = {
 export function scheduledRunPresentation(run: Pick<ScheduledOccurrence, 'status' | 'error' | 'manualRetry' | 'operations'>): { label: string; tone: string } {
   if (run.manualRetry && run.status === 'waiting_retry' && run.error?.code === scheduledManualRetryQueuedCode) return { label: '等待执行', tone: 'pending' }
   return { label: RUN_LABELS[run.status], tone: run.status === 'review' ? 'failed' : run.status }
+}
+
+export function scheduledOutcomePresentation(
+  run: Pick<ScheduledOccurrence, 'status' | 'error' | 'operations'> & { plan?: Pick<ScheduledOccurrence['plan'], 'assessmentItems'> },
+  execution?: Pick<ArrangementExecutionSnapshot, 'nodes' | 'status'> | null,
+  deliverables?: ReadonlyArray<{ name: string; category?: 'intermediate' | 'final' | 'unverified' }>,
+): WorkOutcomeSummary | null {
+  return resolveScheduledOutcome({ run, execution, deliverables })
 }
 
 export function scheduledNotice(run: Pick<ScheduledOccurrence, 'status' | 'error' | 'operations'>): string | undefined {

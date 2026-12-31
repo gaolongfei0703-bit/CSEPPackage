@@ -24,10 +24,20 @@ export interface WindowChromeConfig {
   windowsRightInset: number
 }
 
-export function getWindowChromeConfig(platform: NodeJS.Platform): WindowChromeConfig {
+type ElectronProcess = NodeJS.Process & { getSystemVersion?: () => string }
+
+function isMacOSTahoeOrLater(version: string) {
+  const major = Number.parseInt(version.split('.', 1)[0] ?? '', 10)
+  return Number.isFinite(major) && major >= 26
+}
+
+export function getWindowChromeConfig(platform: NodeJS.Platform, systemVersion = (process as ElectronProcess).getSystemVersion?.() ?? ''): WindowChromeConfig {
   if (platform === 'darwin') {
     return {
-      titleBarStyle: 'hiddenInset',
+      // macOS Tahoe changed the native hiddenInset hit region. Electron 33's
+      // proxy can swallow the upper half of the first renderer toolbar row.
+      // `hidden` keeps the traffic lights but avoids that extra inset container.
+      titleBarStyle: isMacOSTahoeOrLater(systemVersion) ? 'hidden' : 'hiddenInset',
       trafficLightPosition: { x: 16, y: 14 },
       contentTop: WINDOW_CHROME_HEIGHT,
       windowsRightInset: 0,

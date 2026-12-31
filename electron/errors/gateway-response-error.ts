@@ -19,12 +19,14 @@ export const SDK_CONTEXT_OVERFLOW = 'maximum context length exceeded'
 export const LEGACY_MODEL_VALIDATION_PREFIX = '模型请求参数无效：'
 
 // A generic token-limit message may be a rate limit or an output-parameter limit.
-const CONTEXT_REJECTION = /^(?:(?:(?:this|the) (?:model|endpoint)['’]s )?maximum context length\b|context[ _](?:length|window)[ _](?:exceeded|overflow)\b|prompt is too long\b|(?:your |the )?input exceeds the context window\b|(?:requested token count|input length(?: \([\d,]+\))?) exceeds (?:the )?(?:model['’]s )?maximum context length\b)/i
+const CONTEXT_REJECTION = /^(?:(?:(?:this|the) (?:model|endpoint)['’]s )?maximum context length\b|context[ _](?:length|window)[ _](?:exceeded|overflow)\b|prompt is too long\b|(?:your |the )?input exceeds the context window\b|(?:the )?input token count(?: \([\d,]+\))? exceeds (?:the )?maximum\b|(?:requested token count|input length(?: \([\d,]+\))?) exceeds (?:the )?(?:model['’]s )?maximum context length\b)/i
 // The SDK also accepts vague token-count complaints and byte-size errors. They do not prove context overflow.
 const CONTEXT_CLUE = /\b(?:context[ _](?:window|length|size)|prompt|input|model token limit|length of the messages)\b/i
 const OUTPUT_TOKEN_FIELD = /^max_(?:output_|completion_)?tokens$/i
 const TOKEN_REJECTION = /^(?:too many tokens\b|(?:output )?token limit exceeded\b)/i
 const SESSION_CONTEXT_REJECTION = /^(?:会话上下文(?:引用)?已失效(?=[，。；：.,;:]|$)|(?:the )?(?:session|conversation) context(?: reference)? (?:has expired|is (?:expired|invalid|no longer valid))(?=[.,;:]|$)|previous response(?: with id ['"][\w-]+['"])? (?:was )?not found(?=[.,;:]|$))/i
+const TOOL_HISTORY_VALIDATION_FIELD = /^(?:messages|input)(?:\[\d+\]|\.\d+)\.(?:tool_call_id|tool_use_id|tool_calls|call_id)\b|^(?:tool_call_id|tool_use_id|call_id)$/i
+const TOOL_HISTORY_VALIDATION_TEXT = /(?:(?:missing|invalid|empty|unmatched|unexpected|unknown|duplicate)\s+(?:required\s+)?(?:parameter\s+)?['"`]?(?:tool_call_id|tool_use_id|tool_calls|call_id|function_call_output)['"`]?|\b(?:tool_call_id|tool_use_id)\b.{0,80}\b(?:required|missing|must|not found|does not match|mismatch|invalid|expected)\b|\bmessages(?:\[\d+\]|\.\d+)\.tool_call_id\b|\brole\s*['":=]?\s*['"]?tool['"]?\s+must\s+(?:be\s+a\s+response|follow|have|include)\b|\ban assistant message with ['"]?tool_calls['"]? must be followed by tool messages\b|\btool_use\b.{0,80}\bwithout\s+(?:a\s+)?(?:corresponding\s+)?tool_result\b|\btool_result\b.{0,80}\bwithout\s+(?:a\s+)?(?:corresponding\s+)?tool_use\b|工具结果必须(?:提供|关联)[^。\n]{0,40}tool_call_id|同轮工具调用\s*ID\s*不能重复|仅\s*tool\s*消息可以关联工具结果)/i
 
 function billingFailure(code: string, reason = ''): 'MODEL_INSUFFICIENT_FUNDS' | 'MODEL_QUOTA_EXCEEDED' | undefined {
   if (/(?:^|_)(?:INSUFFICIENT_FUNDS|INSUFFICIENT_BALANCE|BALANCE_INSUFFICIENT|BALANCE_EXHAUSTED)$/i.test(code) || /\b(?:insufficient (?:funds|balance)|balance (?:is )?insufficient)\b|余额不足/i.test(reason)) return 'MODEL_INSUFFICIENT_FUNDS'
@@ -95,6 +97,13 @@ function inspectModelFailure(value: unknown, sdkOverflow?: (message: string) => 
     timeout ||= statuses.includes(408) || statuses.includes(504)
     if (statuses.includes(429) || codes.includes('platform_admission_rejected')
       || codes.some(code => /^(?:rate_limit(?:_error|_exceeded)?|rate_limited|too_many_requests|throttlingexception|429)$/.test(code))) rateLimited = true
+    const toolHistoryInvalid = codes.includes('invalid_tool_message')
+      || TOOL_HISTORY_VALIDATION_FIELD.test(field)
+      || (!serialized && TOOL_HISTORY_VALIDATION_TEXT.test(text))
+    if (toolHistoryInvalid) {
+      invalid = true
+      validationTarget = true
+    }
     // A suggested output adjustment is not a rejection of that parameter.
     validationTarget ||= /^(?:max_(?:output_|completion_)?tokens|tools?|response_format|text\.format)\b/i.test(field)
       || /\boutput token limit\b|^(?:invalid\s+)?max_(?:output_|completion_)?tokens\b/i.test(text)

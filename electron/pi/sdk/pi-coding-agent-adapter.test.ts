@@ -1037,7 +1037,8 @@ for (const [surface, mode] of [['arrangement', { arrangementNodeId: 'arranged-st
     ])
     const tool = result.bodies[0]?.tools?.find(item => item.function.name === name)
     assert.ok(tool)
-    assert.ok(Object.hasOwn(tool.function.parameters.properties as object, 'progress_summary'))
+    const properties = tool.function.parameters.properties as Record<string, unknown>
+    assert.deepEqual(properties.progress_summary, { type: 'string', description: '本次动作与对象', maxLength: 40 })
     assert.deepEqual(tool.function.parameters.required, ['progress_summary'])
     const timeTool = result.bodies[0]?.tools?.find(item => item.function.name === 'get_current_time')
     assert.ok(timeTool)
@@ -1321,6 +1322,8 @@ print('Report written')`
     assert.ok(bodies[0].tools?.some(tool => tool.function.name === RUN_PYTHON_TOOL))
     const python = bodies[0].tools!.find(tool => tool.function.name === RUN_PYTHON_TOOL)!
     assert.match(python.function.description, /WASI Python.*ZIP_STORED/)
+    assert.match(python.function.description, /prefer the dedicated attachment spreadsheet operations or xlsx_file/)
+    assert.match(python.function.description, /compact JSON object with columns .* and rows /)
     const approvedOutput = join(root, directory, 'report.html')
     assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ toolName: RUN_PYTHON_TOOL, input: { purpose, timeoutSeconds: 60,
       inputScope: [`${directory}/input.csv`], outputScope: approvedOutput } })))
@@ -2603,9 +2606,9 @@ describe('trusted media host tools with the real Pi SDK', () => {
       await writeFile(join(root, '.pi', 'SYSTEM.md'), 'LOCAL_SYSTEM_OVERRIDE_MUST_NOT_APPEAR')
     })
     const prompt = bodies[0].messages.filter(message => message.role === 'system').map(message => messageText(message.content)).join('\n')
-    assert.match(prompt, /你运行在 Pi 中。你通过读取文件、执行命令、编辑代码和创建新文件来帮助用户。/)
+    assert.match(prompt, /^当前任务在宇彤枢云中执行。/u)
     assert.match(prompt, /当前工作目录：.*sep-pi-media-/)
-    assert.match(prompt, /主要文档：.*README.md/)
+    assert.doesNotMatch(prompt, /Pi documentation|Pi 文档|Main documentation:|主要文档：/u)
     assert.doesNotMatch(prompt, /EMPLOYEE_OVERRIDE_MUST_NOT_APPEAR|LOCAL_SKILL_MUST_NOT_APPEAR|LOCAL_SYSTEM_OVERRIDE_MUST_NOT_APPEAR|<employee_profile>|<available_skills>/)
     assert.ok(bodies[0].tools?.some(tool => tool.function.name === 'read'))
     assert.ok(!bodies[0].tools?.some(tool => tool.function.name.startsWith('media_')))

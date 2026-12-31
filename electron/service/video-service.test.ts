@@ -1075,3 +1075,13 @@ for (const states of [
     assert.equal(submissions, 1); assert.equal(quotes, 1)
   })
 }
+
+it('listJobsSnapshot and listJobs scope disk reads to the requested taskId', async () => {
+  const f = await fixture()
+  const broken = await f.service.generate('task-a', input())
+  await writeFile(join(f.task, 'jobs', `${broken.jobId}.json`), 'corrupt evidence')
+  const reopened = f.rebuilt()
+  assert.deepEqual(await reopened.listJobsSnapshot('task-b'), [])
+  assert.deepEqual(await reopened.listJobs('task-b'), [])
+  await assert.rejects(reopened.listJobsSnapshot('task-a'), /preserved/)
+})

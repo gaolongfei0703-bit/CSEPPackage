@@ -101,7 +101,7 @@ export class ConversationVideoRunService implements VideoRunPort {
     }
     this.runs.set(this.key(input.taskId, input.runId), run)
     try {
-      const existing = (await this.options.store.listJobs(scope)).filter(job => job.taskId === input.taskId &&
+      const existing = (await this.options.store.listJobs(scope, input.taskId)).filter(job => job.taskId === input.taskId &&
         (job.executionMode ?? 'mock') === (this.options.mock ? 'mock' : 'real'))
       this.validate(run)
       const excluded = videoDefaultRecoveryExclusions(existing)
@@ -176,7 +176,7 @@ export class ConversationVideoRunService implements VideoRunPort {
     for (;;) {
       signal.throwIfAborted()
       this.validate(run)
-      const jobs = await this.options.store.listJobs(run.scope)
+      const jobs = await this.options.store.listJobs(run.scope, run.input.taskId)
       this.validate(run)
       const relevant = jobs.filter(job => job.taskId === run.input.taskId && run.jobs.has(job.jobId))
       const denied = relevant.find(job => job.trackingStatus === 'AUTH_REQUIRED')

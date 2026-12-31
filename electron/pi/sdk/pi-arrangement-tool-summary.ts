@@ -23,7 +23,7 @@ export function withArrangementToolSummaries(tools: Tool[]): Tool[] {
     const required = 'required' in tool.parameters && Array.isArray(tool.parameters.required) ? tool.parameters.required : []
     return { ...tool, parameters: { ...tool.parameters, properties: {
       ...properties,
-      [field]: { type: 'string', description: '描述本次调用的具体动作与直接对象，保留能区分相邻调用的参数条件。', maxLength: 40 },
+      [field]: { type: 'string', description: '本次动作与对象', maxLength: 40 },
     }, required: [...new Set([...required, field])] } }
   })
 }

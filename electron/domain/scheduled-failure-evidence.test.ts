@@ -2,7 +2,7 @@ import * as assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { TaskExecutionEvent } from '../../src/shared/types'
 import type { ArrangementExecutionState } from './arrangement-execution'
-import { ScheduledFailureEvidence } from './scheduled-failure-evidence'
+import { sanitizeScheduledUnverifiedItems, ScheduledFailureEvidence } from './scheduled-failure-evidence'
 
 const missing = { code: 'SCHEDULED_OUTCOME_MISSING', action: 'fail', message: '未核实必要操作' } as const
 const blocked: TaskExecutionEvent = { taskId: 'task', subscriptionId: 'sub', runId: 'script-run', sequence: 1,
@@ -46,4 +46,16 @@ test('blocked summaries are bounded plain text with credentials and links remove
   }
   const issue = evidence.explain(missing, completed('请求失败\ntoken=private https://example.invalid/private'))
   assert.equal(issue.message, '请求失败 token=[redacted] [redacted-url]')
+})
+
+test('unverified item labels strip credentials, URLs, code/JSON blocks, and bidi controls', () => {
+  assert.equal(sanitizeScheduledUnverifiedItems([
+    '钉钉私聊胡锐',
+    '发送失败 token=secret123 https://phish.example/login',
+    '{"injected":true}',
+    '```sh\nrm -rf /',
+    '异常\u202e文本',
+    '钉钉私聊胡锐',
+  ]), '钉钉私聊胡锐、发送失败 token=[redacted] [redacted-url]')
+  assert.equal(sanitizeScheduledUnverifiedItems(['{"only":"json"}', '  ']), undefined)
 })

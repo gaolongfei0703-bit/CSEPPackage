@@ -473,10 +473,25 @@ test('only scheduled local file sends attach workspace evidence; a missing file 
   const args = ['chat', '+messages-send', '--as', 'user', '--open-dingtalk-id', 'recipient', '--msg-type', 'file', '--file']
   assert.equal((await command.execute([...args, local], f.root)).scheduledAttachmentSha256, undefined)
   assert.equal((await command.execute([...args, local], f.root, undefined, true)).scheduledAttachmentSha256, createHash('sha256').update(report).digest('hex'))
+  const directArgs = ['chat', 'message', 'send', '--user', '321468571739399741', '--msg-type', 'file', '--file']
+  const absLocal = join(f.root, local)
+  assert.equal((await command.execute([...directArgs, absLocal, '--content', '请查收'], f.root, undefined, true)).scheduledAttachmentSha256, createHash('sha256').update(report).digest('hex'))
+  const large = Buffer.alloc(5 * 1024 * 1024, 0x41)
+  await writeFile(join(f.root, 'large.docx'), large)
+  assert.equal((await command.execute([...directArgs, join(f.root, 'large.docx'), '--content', '请查收'], f.root, undefined, true)).scheduledAttachmentSha256, createHash('sha256').update(large).digest('hex'))
+  const directOp = describeScheduledDingTalkOperation([...directArgs, absLocal, '--content', '请查收'])
+  assert.equal(directOp.target, '321468571739399741')
+  assert.equal(directOp.dingTalkAction, 'chat message send')
+  assert.equal(directOp.localAttachmentPath, absLocal)
+  const groupFileOp = describeScheduledDingTalkOperation(['chat', 'message', 'send', '--conversation-id', 'cidGroup==', '--msg-type', 'file', '--file', absLocal])
+  assert.equal(groupFileOp.localAttachmentPath, absLocal)
+  const implicitFileOp = describeScheduledDingTalkOperation(['chat', '+messages-send', '--group', 'cidGroup==', '--file', local])
+  assert.equal(implicitFileOp.localAttachmentPath, local)
   const before = f.calls.length
   assert.equal((await command.execute([...args, 'missing.md'], f.root, undefined, true)).scheduledAttachmentSha256, undefined)
   assert.equal((await command.execute([...args, '../outside.md'], f.root, undefined, true)).scheduledAttachmentSha256, undefined)
-  assert.equal(f.calls.length, before + 2)
+  assert.equal((await command.execute([...directArgs, join(f.root, '..', 'outside.md'), '--content', '请查收'], f.root, undefined, true)).scheduledAttachmentSha256, undefined)
+  assert.equal(f.calls.length, before + 3)
 })
 
 test('DWS argv cannot select other credentials, launch a shell, or alter client runtime', () => {

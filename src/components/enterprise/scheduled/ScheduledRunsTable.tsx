@@ -1,6 +1,6 @@
 import { Check, ChevronDown, History, Search } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { scheduleTime, scheduledRunPresentation } from '../../../features/enterprise/scheduled-task-model'
+import { scheduleTime, scheduledOutcomePresentation, scheduledRunPresentation } from '../../../features/enterprise/scheduled-task-model'
 import type { WorkItem } from '../../../features/enterprise/types'
 import { scheduledRunRecordedAt } from '../../../shared/scheduled-task-state'
 import type { ScheduledOccurrence, ScheduledSnapshot } from '../../../shared/scheduled-tasks'
@@ -105,16 +105,21 @@ export function ScheduledRunsTable({ data, works, navigation, onOpen }: {
   const [status, setStatus] = useState('')
   const [task, setTask] = useState('')
   const definitions = useMemo(() => new Map(data.definitions.map(item => [item.id, item.input.name])), [data.definitions])
-  const workOrigins = useMemo(() => new Map(works.map(work => [work.id, work.scheduledOrigin])), [works])
+  const worksById = useMemo(() => new Map(works.map(work => [work.id, work])), [works])
   const runs = useMemo(() => data.occurrences.slice().sort((a, b) => scheduledRunRecordedAt(b) - scheduledRunRecordedAt(a)), [data.occurrences])
   const names = new Map<string, string>()
   const statuses = new Set<string>()
   const rows = runs.map(run => {
     const currentName = definitions.get(run.definitionId)
     if (!names.has(run.definitionId)) names.set(run.definitionId, currentName ?? run.input.name)
-    const presentation = scheduledRunPresentation(run)
+    const basePresentation = scheduledRunPresentation(run)
+    const linkedWork = worksById.get(run.taskId)
+    const outcome = scheduledOutcomePresentation(run, linkedWork?.arrangementExecution, linkedWork?.deliverables)
+    const presentation = outcome && outcome.state !== 'completed' && outcome.state !== 'failed'
+      ? { label: outcome.label, tone: outcome.state === 'needs-verification' || outcome.state === 'save-error' ? 'blocked' : basePresentation.tone }
+      : basePresentation
     statuses.add(presentation.label)
-    return { run, presentation, currentName }
+    return { run, presentation, currentName, outcome }
   })
   const keyword = search.trim().toLocaleLowerCase()
   const visible = rows.filter(({ run, presentation, currentName }) => (!names.has(task) || task === run.definitionId) &&
@@ -137,19 +142,18 @@ export function ScheduledRunsTable({ data, works, navigation, onOpen }: {
     {visible.length ? <div className="ent-sch-runs-card" role="region" aria-label="运行记录表格" tabIndex={0}>
       <table className="ent-sch-runs-table">
         <thead><tr>{['任务名称', '状态', '运行时间', '耗时', '触发方式'].map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
-        <tbody>{visible.map(({ run, presentation, currentName }) => {
+        <tbody>{visible.map(({ run, presentation, currentName, outcome }) => {
           const timestamp = run.startedAt ?? scheduledRunRecordedAt(run)
           const { timezone } = run.input
-          const timeLabel = scheduleTime(timestamp, timezone)
-          const origin = workOrigins.get(run.taskId)
+          const origin = worksById.get(run.taskId)?.scheduledOrigin
           const hasWork = origin?.definitionId === run.definitionId && origin?.occurrenceId === run.id
           const open = hasWork || currentName !== undefined ? () => onOpen(run, hasWork) : undefined
           return <tr key={run.id} className={open ? 'ent-sch-run-row' : undefined} onClick={open}>
             <th scope="row" title={run.input.name}>{open
-              ? <button className="ent-sch-run-title" type="button" aria-label={run.input.name + '，' + timeLabel}>{run.input.name}</button>
+              ? <button className="ent-sch-run-title" type="button" aria-label={run.input.name + '，' + scheduleTime(timestamp, timezone)}>{run.input.name}</button>
               : run.input.name}</th>
-            <td><span className={'ent-sch-status ' + presentation.tone}>{presentation.label}</span></td>
-            <td><time dateTime={new Date(timestamp).toISOString()} title={timezone}>{timeLabel}</time></td>
+            <td><span className={'ent-sch-status ' + presentation.tone} title={outcome?.detail}>{presentation.label}</span></td>
+            <td><time dateTime={new Date(timestamp).toISOString()} title={timezone}>{scheduleTime(timestamp, timezone)}</time></td>
             <td>{duration(run)}</td>
             <td>{trigger(run)}</td>
           </tr>

@@ -7,6 +7,23 @@ import { ScheduledConnectorError } from './connectors'
 const genericFailures = new Set(['SCHEDULED_OUTCOME_MISSING', 'SCHEDULED_OPERATION_NOT_EXECUTED', 'SCHEDULED_OPERATION_FAILED'])
 export const scheduledExternalWorkTool = 'scheduled_external_work'
 
+export function sanitizeScheduledModelText(value: string, maxLength = 500): string | undefined {
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > maxLength || /[{}]|```|^\[|[\p{Bidi_Control}]/u.test(trimmed)) return undefined
+  const message = redactModelTraceText(trimmed).replace(/https?:\/\/\S+/gi, '[redacted-url]').replace(/[\s\p{Cc}]+/gu, ' ').trim()
+  return message || undefined
+}
+
+export function sanitizeScheduledUnverifiedItems(items: readonly string[] | undefined): string | undefined {
+  if (!items?.length) return undefined
+  const sanitized = [...new Set(items
+    .map(item => sanitizeScheduledModelText(item, 160))
+    .filter((item): item is string => Boolean(item))
+    .map(item => item.slice(0, 80)))]
+  if (!sanitized.length) return undefined
+  return sanitized.join('、').slice(0, 200)
+}
+
 /** Live settlement and checkpoint inspection must interpret the same run evidence. */
 export class ScheduledFailureEvidence {
   private readonly blockedRuns = new Set<string>()

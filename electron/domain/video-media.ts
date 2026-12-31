@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { videoOutputSchema, videoPaymentModeSchema, videoReceiptSchema, videoSpecFailureSchema, videoRequestWithIdentitySchema } from '../../src/shared/video-media'
 import type { VideoOutput, VideoReceipt } from '../../src/shared/video-media'
 import { isVideoSubmissionRejectionCode } from '../../src/shared/video-errors'
-import { mediaFailureSchema, mediaSubmissionRejected } from '../../src/shared/media-failure'
+import { mediaFailureSchema, mediaSubmissionRejected, normalizeLegacyMediaFailure } from '../../src/shared/media-failure'
 import { resultSaveIntentSchema } from '../../src/shared/result-files'
 import { mediaDiagnosticErrors } from './arrangement-diagnostic'
 import { mediaRetryGateSchema } from './media-retry-gate'
@@ -71,6 +71,28 @@ export const localVideoJobSchema = z.object({
   }
 })
 export type LocalVideoJob = z.infer<typeof localVideoJobSchema>
+
+function normalizePersistedVideoJob(value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+  const raw = value as Record<string, unknown>
+  if (raw.failure === undefined && raw.submissionFailure === undefined) return value
+  const receipt = raw.receipt !== null && typeof raw.receipt === 'object' && !Array.isArray(raw.receipt)
+    ? raw.receipt as Record<string, unknown> : undefined
+  const fallbackCodes = [raw.error, receipt?.errorCode]
+  const defaultFailureStage = raw.saveStatus === 'SAVE_FAILED' ? 'video-save'
+    : receipt ? 'video-query' : 'video-submit'
+  return {
+    ...raw,
+    ...(raw.failure !== undefined ? { failure: normalizeLegacyMediaFailure(raw.failure, { kind: 'video', defaultStage: defaultFailureStage, fallbackCodes }) } : {}),
+    ...(raw.submissionFailure !== undefined ? { submissionFailure: normalizeLegacyMediaFailure(raw.submissionFailure, { kind: 'video', defaultStage: 'video-submit', fallbackCodes }) } : {}),
+  }
+}
+
+/** Disk read schema that normalizes legacy failure diagnostics before strict job validation. */
+export const persistedLocalVideoJobSchema: z.ZodType<LocalVideoJob> = z.preprocess(
+  normalizePersistedVideoJob,
+  localVideoJobSchema,
+)
 
 /** Unsubmitted candidates must never detach recovery of an existing job. */
 export function videoDefaultRecoveryExclusions(jobs: readonly LocalVideoJob[]): Set<string> {

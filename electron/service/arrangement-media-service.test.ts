@@ -426,3 +426,20 @@ test('scheduled multi-image handoff maps saved outputs to their own requirements
   assert.equal(f.copies(), 0)
   assert.equal((await f.session.materialize(submission!)).length, 2)
 })
+
+test('arrangement media preparation lists video jobs scoped to the current taskId', async () => {
+  const scope = { enterpriseId: 'enterprise', memberId: 'member' }
+  const node: ArrangementNode = { id: 'node', subscriptionId: 'employee', modelId: 'model', title: 'Video', instruction: 'Generate video', expectedOutput: 'Video', dependsOn: [], skillIds: [],
+    mediaRequirements: [{ id: 'video', kind: 'video', operation: 'text-to-video', specRevision: 1, requiredSpec: { durationSeconds: 5 }, generationMethod: 'ai-generated' }] }
+  const listedTasks: Array<string | undefined> = []
+  const options = {
+    scope: { currentScope: () => scope }, getTask: async () => ({ subscriptionId: 'employee' }),
+    plans: { get: async () => ({ planHash: 'hash', nodes: [node], workspace: { path: '/workspace' } }) },
+    checkpoints: { get: async () => null }, runs: { list: async () => [] }, links: { list: async () => [] },
+    images: { listJobs: async () => [] },
+    videos: { listJobs: async (_scope: unknown, taskId?: string) => { listedTasks.push(taskId); return [] } },
+    assets: {}, media: {},
+  } as unknown as ArrangementMediaServiceOptions
+  await new ArrangementMediaService(options).prepareNode({ taskId: 'task-current', arrangementRunId: 'arrangement', nodeRunId: 'run', attempt: 1, planHash: 'hash', node, signal: new AbortController().signal })
+  assert.deepEqual(listedTasks, ['task-current'])
+})

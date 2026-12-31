@@ -482,6 +482,56 @@ test('projects database TSV cell hits back into the exact wire text across proto
   } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
 })
 
+test('keeps confirmed administrative names without exempting bare names, markets or explicit name fields', () => {
+  const names = ['宁波', '宁波市', '浙江', '吉林', '广西', '宁波', '宁波', '宁波', '宁波', '虚构', '合成柳岸路81号']
+  const parts = ['收货地：宁波市', '地区：宁波市', '浙江省', '吉林市', '广西壮族自治区', '联系人：宁波市', '裸词：宁波',
+    '宁波市场', '宁波省', '虚构市', '住址：宁波市合成柳岸路81号']
+  const source = parts.join('；')
+  let offset = 0
+  const hits = parts.map((part, i): ModelSpan => {
+    const start = offset + part.indexOf(names[i]); offset += part.length + 1
+    return [start, start + names[i].length, i === parts.length - 1 ? 'address' : 'person']
+  })
+  assert.equal(redactKnowledgeText(source, hits, ['person', 'address']).markdown,
+    '收货地：宁波市；地区：宁波市；浙江省；吉林市；广西壮族自治区；联系人：[姓名已隐藏]市；裸词：[姓名已隐藏]；[姓名已隐藏]市场；[姓名已隐藏]省；[姓名已隐藏]市；住址：宁波市[地址已隐藏]')
+})
+
+test('reuses rules and column inference for structured Python stdout without changing legacy output', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-python-table-privacy-'))
+  const uninstall = installClientPrivacy(dir, () => {})
+  const parsed = { columns: ['经办', '姓名', '所在城市', '手机号', '订单号', '金额'],
+    rows: [['林小禾', '宁波市', '宁波市', fixturePhone, fixturePhone, 12.5], ['甲乙', '王小雨', '杭州市', '13800000002', 'ORDER-002', 20]] }
+  const envelope = (stdout: string) => ({ outcome: { state: 'completed' }, execution: { status: 'finished', exitCode: 0, truncated: false, stdout, stderr: '' },
+    export: { status: 'not_requested', files: [] } })
+  const request = (stdout: string) => ({ input: [
+    { type: 'function_call', call_id: 'python-table', name: 'run_python', arguments: JSON.stringify({ code: 'print()' }) },
+    { type: 'function_call_output', call_id: 'python-table', output: JSON.stringify(envelope(stdout)) },
+  ] })
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text =>
+    [...text.matchAll(/林小禾|宁波市|杭州市/gu)].map(hit => [hit.index!, hit.index! + hit[0].length, 'person']))
+  try {
+    await setClientPrivacySettings({ enabled: true, types: ['phone', 'person'], nerEnabled: true, columnThreshold: 0.35 })
+    const prepare = createClientPrivacySession('python-table', scan)
+    const original = request(JSON.stringify(parsed))
+    const plan = await prepare(original)
+    try {
+      const wire = (plan.payload as typeof original).input[1].output!
+      const masked = JSON.parse(JSON.parse(wire).execution.stdout) as typeof parsed
+      assert.deepEqual(masked.columns, parsed.columns)
+      assert.match(String(masked.rows[0][0]), /\[\[SEP_PERSON_/u)
+      assert.match(String(masked.rows[1][0]), /\[\[SEP_PERSON_/u)
+      assert.match(String(masked.rows[0][1]), /\[\[SEP_PERSON_/u)
+      assert.deepEqual(masked.rows.map(row => row[2]), ['宁波市', '杭州市'])
+      for (const row of masked.rows) assert.match(String(row[3]), /\[\[SEP_PHONE_/u)
+      assert.deepEqual(masked.rows.map(row => row.slice(4)), parsed.rows.map(row => row.slice(4)))
+      assert.equal(plan.restore?.restoreText(wire), original.input[1].output)
+    } finally { plan.restore?.dispose() }
+    const legacy = request(`手机号  订单号\n${fixturePhone}  ORDER-001`)
+    const unchanged = await prepare(legacy)
+    try { assert.deepEqual(unchanged.payload, legacy) } finally { unchanged.restore?.dispose() }
+  } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('uses the original text for NER and merges rule-only, NER-only and duplicate matches across entrances', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-original-'))
   installClientPrivacy(dir, () => {})
@@ -581,6 +631,9 @@ test('automatically masks by default, deduplicates notices, and preserves saved 
     const instructions = (masked.payload as typeof payload).instructions
     assert.ok(instructions.startsWith(payload.instructions + '\n\n'))
     assert.match(instructions, /本机隐私保护.*占位符.*映射只在客户端/u)
+    const typeLegend = instructions.split('\n').find(line => line.startsWith('类型对照：'))
+    assert.equal(typeLegend, '类型对照：BANK=金融账号；IDENTITY=身份证号；PHONE=手机号；ADDRESS=详细住址；EMAIL=邮箱；ACCOUNT=个人账号；IP_ADDRESS=个人 IP；URL=私人链接；CREDENTIAL=凭证；PRIVATE_DATE=个人日期时间；PERSON=姓名。')
+    assert.match(instructions, /后面的标识不代表原值，不要按其字符或数字外观推断类型/u)
     assert.match(instructions, /遵守原工具的参数结构和用户授权/u)
     assert.match(instructions, /凭证也可在用户已授权的本机工具调用前恢复/u)
     assert.ok(!instructions.includes(alias) && !instructions.includes(fixturePhone))

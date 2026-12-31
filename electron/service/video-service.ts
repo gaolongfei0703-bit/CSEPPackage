@@ -384,8 +384,8 @@ export class VideoService {
     })
   }
 
-  async listJobs(): Promise<LocalVideoJob[]> {
-    const jobs = (await this.store.listJobs(this.scope)).filter(job => (job.executionMode ?? 'mock') === this.mode)
+  async listJobs(taskId?: string): Promise<LocalVideoJob[]> {
+    const jobs = (await this.store.listJobs(this.scope, taskId)).filter(job => (job.executionMode ?? 'mock') === this.mode && (taskId === undefined || job.taskId === taskId))
     const result: LocalVideoJob[] = []
     for (const job of jobs) {
       result.push(await this.locked(job.taskId, job.jobId, async () => {
@@ -406,7 +406,7 @@ export class VideoService {
 
   /** Read-only snapshot for delivery polling; it never waits on a job activity lock. */
   async listJobsSnapshot(taskId?: string): Promise<LocalVideoJob[]> {
-    return (await this.store.listJobs(this.scope)).filter(job => (job.executionMode ?? 'mock') === this.mode && (taskId === undefined || job.taskId === taskId))
+    return (await this.store.listJobs(this.scope, taskId)).filter(job => (job.executionMode ?? 'mock') === this.mode && (taskId === undefined || job.taskId === taskId))
   }
   async listAssets(taskId: string): Promise<VideoAssetState[]> { return this.store.listAssets(this.scope, taskId) }
 

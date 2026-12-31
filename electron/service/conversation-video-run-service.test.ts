@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test'
 import * as assert from 'node:assert/strict'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -8,6 +8,8 @@ import * as fixture from '../../src/shared/fixtures/media-video-v1.json'
 import { videoRuntimeSchema, type VideoRequest } from '../../src/shared/video-media'
 import type { VideoJobView } from '../../src/shared/video-host'
 import { VideoStore } from '../data/video-store'
+import { ScopePath, encodeTaskScopeSegment } from '../data/scope-path'
+import { mediaFailureSchema } from '../../src/shared/media-failure'
 import { MockVideoMediaGateway, type MockVideoScenario } from '../data/mock-video-media-gateway'
 import type { VideoRunPort } from '../domain/video-tools'
 import { AppError } from '../errors/app-error'
@@ -348,4 +350,82 @@ test('conversation stops on persistent invalid original receipts and preserves t
   await assert.rejects(tools.execute('video_from_image', input), /Video receipt differs from original request/)
   assert.equal(f.gateway.calls.submit, 1)
   assert.equal((await f.store.listJobs(owner))[0]?.saveStatus, 'PENDING')
+})
+
+test('new conversation media-setup reads only its own task and tolerates legacy or corrupt manifests in other tasks', { timeout: 10_000 }, async () => {
+  const f = await setup()
+  const videoRoot = join(new ScopePath(f.root).ownerRoot(owner), 'video', 'v1', encodeTaskScopeSegment(owner.subscriptionId, 'subscriptionId'), 'tasks')
+
+  // Seed one historical task with an unreadable corrupt manifest.
+  const corruptJobsDir = join(videoRoot, 'task-corrupt', 'jobs')
+  await mkdir(corruptJobsDir, { recursive: true })
+  await writeFile(join(corruptJobsDir, 'job-corrupt.json'), 'corrupt evidence')
+
+  // Seed another historical task with two legacy records lacking failure.code and using submissionState: "submitted".
+  const legacyJobsDir = join(videoRoot, 'task-legacy', 'jobs')
+  await mkdir(legacyJobsDir, { recursive: true })
+  for (const index of [1, 2]) {
+    await writeFile(join(legacyJobsDir, `job-legacy-${index}.json`), JSON.stringify({
+      version: 1,
+      scope: owner,
+      taskId: 'task-legacy',
+      jobId: `job-legacy-${index}`,
+      executionMode: 'mock',
+      request: {
+        profileId: 'mock-video-from-image',
+        configVersion: 'v1',
+        operation: 'image-to-video',
+        referenceIds: ['reference-a'],
+        creativeBrief: `Legacy video ${index}`,
+        parameters: input.parameters,
+        clientRequestId: `legacy-request-${index}`,
+        quoteId: `legacy-quote-${index}`,
+      },
+      quote: {
+        quoteId: `legacy-quote-${index}`,
+        requestHash: 'f'.repeat(64),
+        expiresAt: Date.now() + 60_000,
+        status: 'quoted',
+        amount: '0',
+        currency: 'MOCK',
+      },
+      submission: 'MAYBE_SENT',
+      receipt: null,
+      trackingStatus: 'INTERRUPTED',
+      saveStatus: 'PENDING',
+      error: index === 1 ? 'SUBMISSION_UNKNOWN' : null,
+      failure: {
+        stage: 'video-submit',
+        submissionState: 'submitted',
+        billingState: 'unknown',
+      },
+      submissionFailure: {
+        stage: 'video-submit',
+        submissionState: 'submitted',
+      },
+      createdAt: index,
+      updatedAt: index,
+    }))
+  }
+
+  // Starting a brand-new conversation task must succeed even while task-corrupt exists in the same employee scope.
+  const tools = await f.video.prepareRun({ ...f.run, taskId: 'task-new', runId: 'run-new' })
+  assert.ok(tools)
+  const result = await tools.execute('video_from_image', input) as VideoJobView
+  await f.video.waitForRun('task-new', 'run-new')
+  assert.equal(result.generationStatus, 'SUCCEEDED')
+  assert.equal(result.saveStatus, 'SAVED')
+  await f.video.finishRun('task-new', 'run-new')
+
+  // Opening the legacy task itself must also succeed and expose schema-valid failure details.
+  const legacyView = await f.ipc.getTaskVideo('task-legacy')
+  assert.equal(legacyView.jobs.length, 2)
+  for (const job of legacyView.jobs) {
+    assert.equal(job.generationStatus, 'SUBMISSION_UNKNOWN')
+    assert.equal(mediaFailureSchema.safeParse(job.failure).success, true)
+    assert.equal(mediaFailureSchema.safeParse(job.submissionFailure).success, true)
+    assert.equal(job.failure?.submissionState, undefined)
+  }
+  assert.equal(legacyView.jobs[0]?.failure?.code, 'SUBMISSION_UNKNOWN')
+  assert.equal(legacyView.jobs[1]?.failure?.code, 'MEDIA_FAILED')
 })

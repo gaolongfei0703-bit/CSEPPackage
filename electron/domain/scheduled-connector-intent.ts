@@ -61,7 +61,7 @@ export function scheduledConnectorDependencies(goal: string, plan: ScheduledWork
     const prefix = id.replaceAll('-', '_')
     const namespace = scheduledMcpServerName(id, id)
     const tool = new RegExp(`(?:^|[^a-z0-9_])(?:${prefix}_(?:execute|schema|reference|discover|call)|mcp__(?:${prefix}|${namespace})__[a-z0-9_]+)(?![a-z0-9_])`, 'i')
-    return plan.completionRequirements?.some(item => tool.test(item.tool)) ||
+    return plan.completionRequirements?.some(item => 'tool' in item && tool.test(item.tool)) ||
       plan.assessmentItems?.some(item => item.kind === 'external' && item.tool && tool.test(item.tool)) ||
       instructions.some(text => tool.test(text)) || requestsConnector(clauses, id)
   })

@@ -42,7 +42,8 @@ const categories: Record<Kind, ClientPrivacyCategory> = {
 // This describes the wire format only. The original values and the reverse map stay on the client.
 const privacyInstructions = [
   '【本机隐私保护】本请求中形如 [[SEP_类型_标识_格式标识]] 的值是敏感字段的占位符，映射只在客户端处理。不要猜测或索要原值。',
-  '把占位符当作其类型对应的值理解（如 PHONE 是手机号，ADDRESS 是详细住址）。无需引用时不要复述；确需在回复中引用时，逐字保留完整占位符，不改写、不拆分、不编造。',
+  `类型对照：${CLIENT_PRIVACY_TYPES.map(type => `${type.toUpperCase()}=${categories[type]}`).join('；')}。`,
+  '只按 SEP_ 后的完整类型标记理解占位符。后面的标识不代表原值，不要按其字符或数字外观推断类型。无需引用时不要复述；确需在回复中引用时，逐字保留完整占位符，不改写、不拆分、不编造。',
   '调用工具时遵守原工具的参数结构和用户授权。模型副本中的占位符仅由本机在对应工具参数执行前恢复；不要修改字段名、工具名、调用 ID、SQL、命令、脚本或路径的结构。凭证也可在用户已授权的本机工具调用前恢复，但不得在模型回复或脱敏工具结果中回显。',
 ].join('\n')
 const cache = new PrivacyProjectionCache()
@@ -415,7 +416,13 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
             supplemental.push(candidate)
           }
         }
-        return [...privacyCandidates(direct, 'ner'), ...supplemental]
+        const projected = privacyCandidates(direct, 'ner').map(candidate => {
+          if (candidate.kind !== 'person') return candidate
+          const target = targets.find(target => target.field && target.offset <= candidate.start &&
+            candidate.end <= target.offset + target.value.length)
+          return target?.field ? { ...candidate, field: target.field } : candidate
+        })
+        return [...projected, ...supplemental]
       } : undefined
       plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias, fieldLookup)
       if (plan.fallback && smart) {

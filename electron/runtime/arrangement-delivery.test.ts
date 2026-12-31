@@ -139,7 +139,7 @@ describe('automatic arrangement final file handover', () => {
       assert.equal(context.useNativeSystemPrompt, true)
       assert.equal(context.modelRequestAwareness, false)
       assert.equal(context.systemPrompt, undefined)
-      assert.match(context.transformSystemPrompt?.('You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.') ?? '', /^你运行在 Pi 中。你通过读取文件/)
+      assert.match(context.transformSystemPrompt?.('You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.') ?? '', /^当前任务在宇彤枢云中执行。/u)
       if (id === 'b') {
         assert.match(system, /deliverables\/a.txt/)
         assert.match(system, /读取快照：/)

@@ -80,7 +80,7 @@ export class ArrangementMediaService implements ArrangementMediaPort {
     const nodeRuns = new Set((await this.options.runs.list(scope, input.taskId))
       .filter(run => run.arrangementNodeId === input.node.id && subscriptions.has(run.subscriptionId)).map(run => run.id))
     const imageJobs = (await this.options.images.listJobs(scope, input.taskId)).filter(job => nodeRuns.has(job.runId) && job.submission !== 'NOT_SENT')
-    const videoJobs = (await Promise.all([...subscriptions].map(subscriptionId => this.options.videos?.listJobs({ ...scope, subscriptionId }) ?? []))).flat()
+    const videoJobs = (await Promise.all([...subscriptions].map(subscriptionId => this.options.videos?.listJobs({ ...scope, subscriptionId }, input.taskId) ?? []))).flat()
       .filter(job => job.taskId === input.taskId && job.runId && nodeRuns.has(job.runId) && job.submission !== 'NOT_SENT')
     if (imageJobs.some(job => !all.some(link => link.kind === 'image' && link.jobId === job.jobId)) ||
       videoJobs.some(job => !all.some(link => link.kind === 'video' && link.jobId === job.jobId))) {

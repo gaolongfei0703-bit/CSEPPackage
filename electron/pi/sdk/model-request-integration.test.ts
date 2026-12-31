@@ -481,9 +481,10 @@ describe('real SDK model request awareness', () => {
     assert.equal(f.progress()?.executionRetries, 1)
     for (const request of f.requests) {
       const system = request.messages.find(message => message.role === 'system')!.content
-      assert.ok(system.startsWith('你运行在 Pi 中。你通过读取文件、执行命令、编辑代码和创建新文件来帮助用户。'))
+      assert.ok(system.startsWith('当前任务在宇彤枢云中执行。'))
       assert.equal(system.split('# 硅基伙伴节点执行要求').length, 2)
-      for (const text of ['可用工具：', '主要文档：', '附加文档：', '示例：', '当前工作目录：', f.root.replace(/\\/g, '/'), '研究伙伴', 'node-a', '实际检索片段']) assert.ok(system.includes(text), text)
+      for (const text of ['可用工具：', '当前工作目录：', f.root.replace(/\\/g, '/'), '研究伙伴', 'node-a', '实际检索片段']) assert.ok(system.includes(text), text)
+      assert.doesNotMatch(system, /Pi documentation|Pi 文档|Main documentation:|主要文档：/u)
       assert.doesNotMatch(system, /OLD_EMPLOYEE_OVERRIDE|OLD_DISCOVERED_OVERRIDE|employee_profile|responsibility_judgment|当前节点执行情况|自动编排规划 Agent|expert coding assistant/)
     }
     assert.deepEqual(f.payloadErrors, [])

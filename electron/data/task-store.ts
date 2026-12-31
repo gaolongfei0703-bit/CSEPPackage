@@ -10,6 +10,7 @@ import { TaskStatus, type ClientTask, type ClientTaskLog } from '../../src/share
 import { externalResultReceiptSchema, localMediaReceiptSchema, resultSaveIntentSchema } from '../../src/shared/result-files'
 import { cloudDocumentResultSchema } from '../../src/shared/cloud-document-result'
 import { scheduledFollowupSchema } from '../../src/shared/scheduled-output-requirements'
+import { workOutcomeSummarySchema } from '../../src/shared/work-outcome'
 import { describeError } from '../common/redact'
 import { logger } from '../common/logger'
 import { wechatTaskOrigin } from '../domain/wechat-inbox'
@@ -149,6 +150,10 @@ function parseTask(value: unknown): ClientTask | null {
     lastRunEndedAt: typeof item.lastRunEndedAt === 'number' && Number.isFinite(item.lastRunEndedAt) ? item.lastRunEndedAt : null,
     executionHealth: item.executionHealth === 'start-failed' ? 'start-failed' : undefined,
     startFailureAt: typeof item.startFailureAt === 'number' && Number.isFinite(item.startFailureAt) ? item.startFailureAt : null,
+    ...(item.outcomeSummary !== undefined ? (() => {
+      const parsed = workOutcomeSummarySchema.safeParse(item.outcomeSummary)
+      return parsed.success ? { outcomeSummary: parsed.data } : {}
+    })() : {}),
   }
 }
 

@@ -591,7 +591,8 @@ describe('PiTaskWorker', () => {
           const messages = request.messages as Array<{ role: string; content: string }>
           const system = messages.find(message => message.role === 'system')?.content
           assert.ok(system)
-          assert.match(system, /You are an expert coding assistant operating inside pi/)
+          assert.match(system, /^当前任务在宇彤枢云中执行。/u)
+          assert.doesNotMatch(system, /Pi documentation|Pi 文档|Main documentation:|主要文档：/u)
           assert.match(system, /Existing host instructions/)
           assert.match(system, /Fixed node contract: read employee skills/)
           assert.ok(system.includes(`第 ${index + 1} 次执行模型请求`))

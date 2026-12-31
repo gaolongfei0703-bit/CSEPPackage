@@ -10,7 +10,9 @@ import { validateDeliveryFiles } from '../../data/arrangement-delivery-files'
 import { selectedAttachmentOriginal } from '../../data/attachment-original'
 import type { PythonExportResult } from '../../data/python-export-store'
 import { effectivePermissionPolicy, type ArrangementNode } from '../../domain/arrangement-plan'
-import { runtimeFileToolPolicy } from '../../runtime/file-tool-policy'
+import { runtimeAttachmentReadScope, runtimeFileToolPolicy, runtimeOriginalFiles } from '../../runtime/file-tool-policy'
+import { createConversationAttachmentPrivacy, prepareConversationAttachments } from '../../runtime/conversation-attachments'
+import { conversationAttachmentTool } from './pi-conversation-attachment'
 import { bundledPythonExecutable, type runPython } from '../../runtime/python-runtime'
 import { powerShellToolAllowed } from './pi-python-tool'
 import { normalizeEvent, powerShellTool, pythonTool } from './pi-coding-agent-adapter'
@@ -49,6 +51,55 @@ function scriptResult(response: { content: { type: string; text?: string }[] }) 
 async function invoke(tool: ReturnType<typeof pythonTool>, input: unknown, id = 'call', signal?: AbortSignal) {
   return scriptResult(await tool.execute(id, input as never, signal, undefined, {} as never))
 }
+
+test('attachment readOnlyPath is an authorized Python input, not a write-back reference', async t => {
+  const { config, root } = await fixture(t, false)
+  const raw = '手机号：13900001234\n订单号：ORDER-001'
+  const path = join(root, 'snapshot.txt')
+  await writeFile(path, raw)
+  const attachmentId = 'attachment-script-input'
+  const attachment = { attachmentId, sha256: 'a'.repeat(64), displayName: 'fixture.txt', mediaType: 'text/plain',
+    byteLength: Buffer.byteLength(raw), extractionStatus: 'ready' as const, extractedText: raw, readPath: path }
+  const privacy = createConversationAttachmentPrivacy(new AbortController().signal,
+    async () => ({ enabled: true, nerEnabled: false, types: ['phone'] }))
+  assert.ok(privacy.protects(attachment, await privacy.enabled()))
+  const { reader } = await prepareConversationAttachments({ current: [attachment], messages: [], taskId: 'fixture',
+    scope: { memberId: 'member', enterpriseId: 'enterprise' }, canRead: () => true,
+    assertActive: signal => signal?.throwIfAborted(), allowsImages: false, privacy,
+    store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+      resolveTaskInputs: async () => ({ attachments: [attachment], images: [], digest: '' }) } })
+  assert.ok(reader)
+  const attachmentTool = conversationAttachmentTool(reader)
+  assert.match(attachmentTool.description, /readOnlyPath.*inputs\[\]\.path.*@attachment\/<id>/u)
+  assert.doesNotMatch(attachmentTool.description, /localInputRef/u)
+  const reply = await attachmentTool.execute('read', { operation: 'read', attachmentId }, undefined, undefined, {} as never)
+  const part = reply.content[0]
+  assert.ok(part?.type === 'text')
+  const response = JSON.parse(part.text) as { readOnlyPath: string; text: string }
+  assert.equal(response.readOnlyPath, `@attachment/${attachmentId}`)
+  assert.match(response.text, /\[\[SEP_PHONE_/u)
+  assert.doesNotMatch(response.text, /13900001234/u)
+
+  const policy = config.toolPolicy!
+  assert.match(runtimeOriginalFiles(policy, [attachment], true).rules, /inputs\[\]\.path 使用 read 返回的 readOnlyPath，而不是原件标识/u)
+  config.toolPolicy = { ...policy, ...runtimeAttachmentReadScope([attachment]),
+    attachmentInputsByRef: new Map([[`@attachment/${attachmentId}`, path]]), protectedAttachmentPaths: [path] }
+  let executions = 0
+  const execute: ConversationScriptExecution = async (_executable, _code, _signal, options) => {
+    executions++
+    assert.equal(options?.inputs?.get('fixture.txt')?.toString('utf8'), raw)
+    return { files: new Map(), status: 'finished', exitCode: 0, stdout: 'ORDER-001', stderr: '', truncated: false }
+  }
+  const tool = pythonTool(config, '', execute)
+  const call = { purpose: 'Read an authorized attachment locally', code: 'pass', resultMode: 'stdout',
+    inputs: [{ name: 'fixture.txt', path: response.readOnlyPath }] }
+  const result = await invoke(tool, call, 'authorized')
+  assert.equal(result.execution?.stdout, 'ORDER-001')
+  const denied = await invoke(tool, { ...call, inputs: [{ name: 'fixture.txt', path: '@attachment/not-authorized' }] }, 'denied')
+  assert.equal(denied.export.error?.code, 'PATH_DENIED')
+  assert.equal(executions, 1)
+  assert.equal(await readFile(path, 'utf8'), raw)
+})
 
 test('scheduled Python replaces binary outputs and preserves only the first version', async t => {
   const { config, root, workspaceDir, guest, fake } = await fixture(t)
@@ -276,6 +327,10 @@ test('each script call selects its own results and rejects conflicting modes bef
     const call = { purpose: 'Check SVG', code: 'check' }
     const oldCall = (args: unknown) => validateToolArguments(tool, { type: 'toolCall', id: 'old', name: tool.name, arguments: tool.prepareArguments!(args) })
     assert.match(tool.description, /even when an earlier call exported files/)
+    if (tool.name === 'run_python') {
+      assert.match(tool.description, /prefer the dedicated attachment spreadsheet operations or xlsx_file/)
+      assert.match(tool.description, /compact JSON object with columns .* and rows /)
+    } else assert.doesNotMatch(tool.description, /compact JSON object with columns/)
     assert.ok(tool.parameters.required?.includes('resultMode'))
     assert.equal(oldCall(call).resultMode, 'stdout')
     assert.equal(oldCall({ ...call, output }).resultMode, 'export')

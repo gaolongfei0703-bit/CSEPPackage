@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { isAbsolute, relative, sep } from 'node:path'
 import { unzipSync, strFromU8 } from 'fflate'
 import { z } from 'zod'
 import type { ConnectorState } from '../../src/shared/connectors'
@@ -90,12 +91,24 @@ function statusFailure(result: ConnectorCommandResult): AuthorizationFailure | u
   }
 }
 
+const MAX_SCHEDULED_ATTACHMENT_DIGEST_BYTES = 50 * 1024 * 1024
+
+function workspaceRelativeAttachmentPath(workspace: string, rawPath: string): string | undefined {
+  const normalized = rawPath.replace(/^\.[\\/]/u, '')
+  if (!isAbsolute(normalized)) return normalized
+  const rel = relative(workspace, normalized)
+  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return undefined
+  return rel.replaceAll('\\', '/')
+}
+
 async function scheduledAttachmentDigest(workspace: string, path: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
+    const relativePath = workspaceRelativeAttachmentPath(workspace, path)
+    if (!relativePath) return undefined
     const { readWorkspaceFile } = await import('../data/arrangement-delivery-files')
-    const limit = AbortSignal.timeout(1000)
+    const limit = AbortSignal.timeout(3000)
     const combined = signal ? AbortSignal.any([signal, limit]) : limit
-    const bytes = await readWorkspaceFile(workspace, path, combined, false, 4 * 1024 * 1024)
+    const bytes = await readWorkspaceFile(workspace, relativePath, combined, false, MAX_SCHEDULED_ATTACHMENT_DIGEST_BYTES)
     return createHash('sha256').update(bytes).digest('hex')
   } catch { return undefined }
 }

@@ -3,9 +3,18 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { getWindowChromeConfig, WINDOW_THEME_COLORS } from './window-layout'
 
-test('macOS reserves a top chrome area and uses inset traffic lights', () => {
-  assert.deepEqual(getWindowChromeConfig('darwin'), {
+test('macOS before Tahoe keeps the existing inset traffic lights', () => {
+  assert.deepEqual(getWindowChromeConfig('darwin', '15.7.3'), {
     titleBarStyle: 'hiddenInset',
+    trafficLightPosition: { x: 16, y: 14 },
+    contentTop: 44,
+    windowsRightInset: 0,
+  })
+})
+
+test('macOS Tahoe uses hidden title chrome without upgrading Electron', () => {
+  assert.deepEqual(getWindowChromeConfig('darwin', '26.0.1'), {
+    titleBarStyle: 'hidden',
     trafficLightPosition: { x: 16, y: 14 },
     contentTop: 44,
     windowsRightInset: 0,
@@ -23,6 +32,11 @@ test('Windows uses a transparent light surface for native hover contrast and res
     contentTop: 44,
     windowsRightInset: 144,
   })
+})
+
+test('unknown or pre-release macOS strings keep the existing contract', () => {
+  assert.equal(getWindowChromeConfig('darwin', 'Tahoe').titleBarStyle, 'hiddenInset')
+  assert.equal(getWindowChromeConfig('darwin', '25.9').titleBarStyle, 'hiddenInset')
 })
 
 test('other platforms keep the same content contract without Windows insets', () => {

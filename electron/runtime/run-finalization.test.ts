@@ -94,29 +94,73 @@ describe('conversation finalization regressions', { timeout: 10_000 }, () => {
     assert.equal((await f.manager.getTask(f.task.id))?.status, TaskStatus.COMPLETED)
   })
 
-  it('settles as failed when the final event cannot be persisted', async () => {
+  it('commits final run outcome before publishing run_completed and marks save-error if event write fails', async () => {
     const f = await conversationFixture()
+    const order: string[] = []
+    const origFinish = f.runs.finish.bind(f.runs)
+    f.runs.finish = async (...args) => {
+      order.push(`finish:${args[3]}`)
+      return origFinish(...args)
+    }
     f.options.events = {
       drain: async () => {}, forgetRun() {}, pendingSideEffects: () => [], takeResponse: () => '',
-      enqueue: async () => { throw new Error('fixture event write failure') },
+      enqueue: async event => {
+        order.push(`event:${event.type}`)
+        throw new Error('fixture event write failure')
+      },
     }
     await f.execute()
     await f.assertReleased()
+    assert.equal(order[0], 'finish:completed')
+    assert.equal(order[1], 'event:run_completed')
     const task = await f.manager.getTask(f.task.id)
-    assert.equal(task?.status, TaskStatus.FAILED)
+    assert.equal(task?.status, TaskStatus.COMPLETED)
     assert.equal(task?.activeRunId, null)
-    assert.equal((await f.runs.get(scope, f.task.id, 'fixture-run'))?.outcome, 'failed')
+    assert.equal(task?.outcomeSummary?.state, 'save-error')
+    assert.equal((await f.runs.get(scope, f.task.id, 'fixture-run'))?.outcome, 'completed')
   })
 
-  it('still settles the task when run finish cannot be persisted', async () => {
+  it('never emits run_completed and marks save-error when run finish cannot be persisted', async () => {
     const f = await conversationFixture()
+    const emitted: string[] = []
+    f.options.events = {
+      drain: async () => {}, forgetRun() {}, pendingSideEffects: () => [], takeResponse: () => '已完成回复',
+      enqueue: async event => { emitted.push(event.type) },
+    }
     f.runs.finish = async () => { throw new Error('fixture run write failure') }
     await f.execute()
     await f.assertReleased()
+    assert.equal(emitted.includes('run_completed'), false)
     const task = await f.manager.getTask(f.task.id)
     assert.equal(task?.status, TaskStatus.FAILED)
     assert.equal(task?.activeRunId, null)
     assert.equal(task?.error, '工作成果保存失败，请检查磁盘空间、成果目录读写权限后重试。')
+    assert.equal(task?.outcomeSummary?.state, 'save-error')
+  })
+
+  it('retries transient run finish without re-running the worker and emits run_completed afterwards', async () => {
+    const f = await conversationFixture()
+    const order: string[] = []
+    let finishCalls = 0
+    const origFinish = f.runs.finish.bind(f.runs)
+    f.runs.finish = async (...args) => {
+      finishCalls++
+      order.push(`finish#${finishCalls}`)
+      if (finishCalls === 1) throw new Error('transient disk lock')
+      return origFinish(...args)
+    }
+    f.options.events = {
+      drain: async () => {}, forgetRun() {}, pendingSideEffects: () => [], takeResponse: () => 'ok',
+      enqueue: async event => { order.push(`event:${event.type}`) },
+    }
+    await f.execute()
+    await f.assertReleased()
+    assert.equal(finishCalls, 2)
+    assert.deepEqual(order, ['finish#1', 'finish#2', 'event:run_completed'])
+    const task = await f.manager.getTask(f.task.id)
+    assert.equal(task?.status, TaskStatus.COMPLETED)
+    assert.equal(task?.outcomeSummary?.state, 'completed')
+    assert.equal((await f.runs.get(scope, f.task.id, 'fixture-run'))?.outcome, 'completed')
   })
 
   it('retries a failed task settle using the already completed run outcome', async () => {
@@ -195,6 +239,11 @@ describe('arrangement finalization regressions', { timeout: 10_000 }, () => {
         await waitFor(async () => (await f.manager.getTask(next.id))?.status === TaskStatus.COMPLETED)
         const task = await f.manager.getTask(f.task.id)
         assert.equal(task?.status, failure === 'parent-run-finish' ? TaskStatus.FAILED : TaskStatus.COMPLETED)
+        if (failure === 'parent-run-finish') {
+          assert.equal(task?.outcomeSummary?.state, 'save-error')
+          assert.equal(task?.outcomeSummary?.completedSteps, 1)
+          assert.equal(task?.outcomeSummary?.totalSteps, 1)
+        }
         assert.equal(task?.activeRunId, null)
         await runtime.stopAll()
         assert.equal(starts, 2)
@@ -202,4 +251,43 @@ describe('arrangement finalization regressions', { timeout: 10_000 }, () => {
       } finally { await runtime.stopAll() }
     })
   }
+
+  it('retries transient parent-run-finish failure without re-running arrangement workers', async () => {
+    const f = await fixture()
+    const arrangement: WorkPlan = {
+      id: f.task.id, schemaVersion: 1, sourceDraftId: 'fixture-draft', sourceDraftRevision: 1,
+      owner: scope, mode: 'manual', title: 'fixture plan', goal: 'fixture goal', conversation: null,
+      nodes: [{ id: 'fixture-node', subscriptionId: employee.subscriptionId, modelId: employee.modelId,
+        title: 'fixture node', instruction: 'fixture instruction', expectedOutput: 'fixture result',
+        dependsOn: [], skillIds: [], requiresUserConfirmation: false }],
+      workspace: { mode: 'shared', path: null }, permissions: effectivePermissionPolicy({ preset: 'workspace-edit', approvalMode: 'auto-approve' }),
+      confirmedInputs: [], planHash: 'fixture-hash', createdAt: Date.now(),
+    }
+    const finish = f.runs.finish.bind(f.runs)
+    let parentFinishAttempts = 0
+    f.runs.finish = async (...args) => {
+      if (args[1] === f.task.id && args[2] === (await f.manager.getTask(f.task.id))?.activeRunId) {
+        parentFinishAttempts++
+        if (parentFinishAttempts === 1) throw new Error('transient parent finish lock')
+      }
+      return finish(...args)
+    }
+    let starts = 0
+    const runtime = new TaskRuntime({
+      taskManager: f.manager, taskRunStore: f.runs, getRefreshToken: () => 'fixture-token',
+      onAuthenticationRequired() {}, onEvent() {}, onApprovalRequest() {},
+      resolveEmployee: () => employee, authorizeEmployee: async () => employee,
+      workPlanStore: { get: async (_scope, taskId) => taskId === f.task.id ? structuredClone(arrangement) : null, save: async () => {} },
+      createWorker: () => ({ async run() { starts++ }, async abort() {}, async dispose() {} }),
+    })
+    try {
+      await runtime.executeTask(f.task.id)
+      await waitFor(async () => (await f.manager.getTask(f.task.id))?.status === TaskStatus.COMPLETED)
+      const task = await f.manager.getTask(f.task.id)
+      assert.equal(task?.status, TaskStatus.COMPLETED)
+      assert.equal(task?.outcomeSummary?.state, 'completed')
+      assert.equal(parentFinishAttempts, 2)
+      assert.equal(starts, 1)
+    } finally { await runtime.stopAll() }
+  })
 })

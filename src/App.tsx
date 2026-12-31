@@ -148,7 +148,7 @@ function AppContent() {
   };
 
   return <>
-    <div className="electron-window-chrome electron-drag-region" aria-hidden="true" />
+    <div className={`electron-window-chrome electron-drag-region${authState ? ' electron-shell-chrome' : ''}`} aria-hidden="true" />
     <ConversationPrivacyToast noticeKey={authState ? privacyToastKey : null} />
     <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(isInlineFileApproval), resolve: resolveApproval }}>
       <TaskConnectorRequests.Provider value={{ requests: toolApprovalRequests.filter(isTaskConnectorRequest), resolve: resolveApproval }}>

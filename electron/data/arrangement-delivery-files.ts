@@ -197,6 +197,41 @@ export function deliveryFileIssue(error: unknown, id: string, path: string): Del
     message: missing ? '规定的最终交付文件不存在，请实际生成并保存文件。' : messages[code] ?? '文件无法读取或内容格式无效，请重新保存有效文件。' }
 }
 
+export interface DeliverableFileSpec {
+  id: string
+  path: string
+  format: string
+  contentPolicy?: 'empty'
+}
+
+export async function validateDeliverableFile(
+  workspace: string,
+  expected: DeliverableFileSpec,
+  nodeRunId: string,
+  signal?: AbortSignal,
+  options: Pick<DeliveryFileOptions, 'updatedSince' | 'inspectContent'> = {},
+): Promise<{ ok: true; file: FinalDeliveryFile; bytes: Buffer } | { ok: false; issues: DeliveryIssue[] }> {
+  signal?.throwIfAborted()
+  try {
+    const bytes = await readWorkspaceFile(workspace, expected.path, signal, expected.contentPolicy === 'empty', MAX_BYTES, options.updatedSince)
+    await validateFormat(bytes, expected.format, expected.contentPolicy)
+    signal?.throwIfAborted()
+    const file: FinalDeliveryFile = {
+      id: expected.id, path: expected.path, format: expected.format,
+      size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+      nodeRunId, validatedAt: Date.now(),
+      ...(expected.contentPolicy ? { contentPolicy: expected.contentPolicy } : {}),
+    }
+    const contentIssues = await options.inspectContent?.(file, bytes)
+    signal?.throwIfAborted()
+    if (contentIssues?.length) return { ok: false, issues: contentIssues }
+    return { ok: true, file, bytes }
+  } catch (error) {
+    signal?.throwIfAborted()
+    return { ok: false, issues: [deliveryFileIssue(error, expected.id, expected.path)] }
+  }
+}
+
 export async function validateDeliveryFiles(workspace: string, node: ArrangementNode, submission: DeliverySubmission, nodeRunId: string, signal?: AbortSignal, options: DeliveryFileOptions = {}): Promise<FileResult> {
   signal?.throwIfAborted()
   // Enable these contracts only after scoped asset materialization and media validation are wired.
@@ -219,15 +254,9 @@ export async function validateDeliveryFiles(workspace: string, node: Arrangement
         files.push(media)
         continue
       }
-      const bytes = await readWorkspaceFile(workspace, expected.path, signal, expected.contentPolicy === 'empty', MAX_BYTES, options.updatedSince)
-      await validateFormat(bytes, expected.format, expected.contentPolicy)
-      signal?.throwIfAborted()
-      const file = { id: expected.id, path: expected.path, format: expected.format, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), nodeRunId, validatedAt: Date.now(),
-        ...(expected.contentPolicy ? { contentPolicy: expected.contentPolicy } : {}) }
-      const contentIssues = await options.inspectContent?.(file, bytes)
-      signal?.throwIfAborted()
-      if (contentIssues?.length) { issues.push(...contentIssues); continue }
-      files.push(options.taskDirectory ? await saveSnapshot(options.taskDirectory, file, bytes, 'confirmed', signal) : file)
+      const validated = await validateDeliverableFile(workspace, expected, nodeRunId, signal, options)
+      if (!validated.ok) { issues.push(...validated.issues); continue }
+      files.push(options.taskDirectory ? await saveSnapshot(options.taskDirectory, validated.file, validated.bytes, 'confirmed', signal) : validated.file)
     } catch (error) { signal?.throwIfAborted(); issues.push(deliveryFileIssue(error, expected.id, expected.path)) }
   }
   return issues.length ? { ok: false, issues } : { ok: true, files }

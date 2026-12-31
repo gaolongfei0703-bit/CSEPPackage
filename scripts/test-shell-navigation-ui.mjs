@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict'
 import { log } from 'node:console'
 import { mkdir } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
-const server = await createServer({ configFile: 'vite.preview.config.ts', logLevel: 'error', server: { host: '127.0.0.1', port: 0, strictPort: false } })
+const server = await createServer({ configFile: fileURLToPath(new URL('../vite.preview.config.ts', import.meta.url)), logLevel: 'error', server: { host: '127.0.0.1', port: 0, strictPort: false } })
 let browser
 try {
   await server.listen()
@@ -71,9 +72,10 @@ try {
       assert.equal(metrics.main.x, metrics.nav.right)
       assert.equal(metrics.nav.x, 0)
       assert.equal(metrics.navButtonsFit, true, 'long labels must stay within the sidebar')
-      assert.equal(metrics.header.y, platform === 'darwin' ? 0 : 44)
+      assert.equal(metrics.header.y, 0, 'the toolbar shares the title bar on Windows and macOS')
       if (platform === 'darwin') {
         assert.equal(metrics.chrome.width, 80)
+        assert.equal(await page.locator('.electron-window-chrome').evaluate(el => getComputedStyle(el).pointerEvents), 'auto')
         assert.ok(metrics.brand.y >= 44)
       }
       assert.ok(metrics.firstNav.y - metrics.brand.bottom >= 32, 'navigation must leave a clear gap below the company icon')
@@ -100,8 +102,11 @@ try {
     await page.getByRole('button', { name: '收起侧栏', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => localStorage.getItem('sep.sidebar.collapsed')), 'false')
     await nav.getByRole('button', { name: '工作', exact: true }).click()
+    await assertLayout(false)
+    await page.getByRole('button', { name: '展开侧栏', exact: true }).click()
     await assertLayout(true)
     await page.getByRole('button', { name: /客户端更新，打开更新面板/ }).click()
+    assert.equal(await page.locator('.electron-window-chrome').count(), 1)
     const updatePanel = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: '客户端更新', exact: true }) })
     await updatePanel.waitFor()
     assert.ok((await updatePanel.boundingBox()).y >= (await page.locator('.ent-top').boundingBox()).height)
@@ -111,7 +116,7 @@ try {
     await page.getByRole('button', { name: '展开侧栏', exact: true }).waitFor()
     await assertLayout(false)
     const work = nav.getByRole('button', { name: '工作', exact: true })
-    await work.hover()
+    await work.focus()
     await page.getByRole('tooltip', { name: '工作', exact: true }).waitFor()
     await page.mouse.move(width - 10, height / 2)
     await page.screenshot({ path: `output/playwright/shell-collapsed-${platform}-${width}-${dark ? 'dark' : 'light'}.png` })

@@ -319,6 +319,8 @@ const mcpArguments = z.record(z.string(), z.json()).refine(value => JSON.stringi
 const mcpPath = z.array(z.string().min(1).max(128)).min(1).max(16)
 const mcpScalar = z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()])
 export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('text'), id: outcomeId, description: assessmentText.optional() }).strict(),
+  z.object({ kind: z.literal('file'), id: outcomeId, nodeId: outcomeId.optional(), deliverableId: outcomeId }).strict(),
   z.object({ kind: z.literal('query'), id: outcomeId, tool: outcomeTool, action: assessmentText.optional(),
     args: z.array(z.string().max(64000)).min(1).max(128).optional(),
     relativeDay: z.number().int().min(-366).max(0).optional(),
