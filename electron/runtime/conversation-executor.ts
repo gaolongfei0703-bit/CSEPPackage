@@ -55,6 +55,8 @@ import type { AttachmentRef } from '../../src/shared/attachment-contracts'
 import type { AttachmentView } from '../../src/shared/attachment-contracts'
 import { createRunCompletion, type WorkerRegistry } from './run-workers'
 import { cleanupRun } from './run-cleanup'
+import { retryFinalization } from './finalization-retry'
+import { workOutcomeLabel, type WorkOutcomeSummary } from '../../src/shared/work-outcome'
 import type { EventPipeline } from './run-events'
 import type { ToolApprovals } from './run-approvals'
 import type { MonitorTaskContentInput, MonitorTaskQueuedInput, MonitorTaskStartedInput, MonitorTaskFinishedInput } from '../domain/task-monitor'
@@ -275,7 +277,10 @@ export class ConversationExecutor {
     let artifactDirectory: ConversationArtifactDirectory | undefined
     let localMedia: BoundLocalMedia | undefined
     let virtualDesktop: import('../domain/virtual-desktop').VirtualDesktopAgent | undefined
+    const initialFileCount = task.files.length
+    const initialCloudDocCount = task.cloudDocuments?.length ?? 0
     let artifactsScanned = false
+    let finalizationStarted = false
     const startedAt = Date.now()
     const receivedAt = queued.messageReceivedAt ?? (queued.messageId ? startedAt : task.createdAt)
     const knowledgeCancellation = new AbortController()
@@ -1104,7 +1109,8 @@ export class ConversationExecutor {
         turnContext.push(formatKnowledgeContext(request.query, result))
       }
       if (active.control !== 'none') {
-        await this.finalize(active, queued, scope, runCreated)
+        finalizationStarted = true
+        await this.finalize(active, queued, scope, runCreated, undefined, false, undefined, finishBrowserTurn, { initialFileCount, initialCloudDocCount })
         return
       }
       const requestContext = turnContext.length ? turnContext.join('\n\n') : undefined
@@ -1136,8 +1142,10 @@ export class ConversationExecutor {
       await this.collectConversationArtifacts(taskId, runId, workspaceDir, artifactDirectory, startedAt, scope)
       artifactsScanned = true
       if (!this.options.workers.isCurrent(active)) return
-      await this.finalize(active, queued, scope, runCreated, undefined, false, sharedWechatScheduleReply(wechatReceipt), finishBrowserTurn)
+      finalizationStarted = true
+      await this.finalize(active, queued, scope, runCreated, undefined, false, sharedWechatScheduleReply(wechatReceipt), finishBrowserTurn, { initialFileCount, initialCloudDocCount })
     } catch (error) {
+      if (finalizationStarted) throw error
       const failedAt = Date.now()
       const diagnostics = this.options.workDiagnostics
       const mayCapture = () => {
@@ -1186,7 +1194,8 @@ export class ConversationExecutor {
           await this.collectConversationArtifacts(taskId, runId, task.workDir ?? this.options.workspaceRoot(), artifactDirectory, startedAt, scope)
           artifactsScanned = true
         }
-        await this.finalize(active, queued, scope, runCreated, error, diagnosticAvailable)
+        finalizationStarted = true
+        await this.finalize(active, queued, scope, runCreated, error, diagnosticAvailable, undefined, finishBrowserTurn, { initialFileCount, initialCloudDocCount })
       } else if (queued.signal?.aborted) {
         await this.options.taskManager
           .settleTaskRun(taskId, runId, TaskStatus.INTERRUPTED)
@@ -1532,7 +1541,9 @@ export class ConversationExecutor {
     diagnosticAvailable = false,
     validatedReply?: string,
     finishBrowserTurn?: () => void,
+    baseline?: { initialFileCount: number; initialCloudDocCount: number },
   ): Promise<void> {
+    const workSucceeded = active.control === 'none' && !failure
     let outcome: TaskRunOutcome = active.control === 'cancel'
       ? 'cancelled'
       : active.control === 'interrupt' || active.control === 'priority-interrupt' || active.control === 'discard-interrupt'
@@ -1547,15 +1558,22 @@ export class ConversationExecutor {
         : undefined
 
     let finalizationFailure: unknown
-    const persist = async (stage: string, operation: () => unknown): Promise<void> => {
-      try { await operation() } catch (cause) {
+    let saveError = false
+    let emittedPendingSideEffect = false
+    const persist = async (stage: string, operation: () => unknown): Promise<boolean> => {
+      try {
+        await retryFinalization(() => Promise.resolve(operation()))
+        return true
+      } catch (cause) {
         finalizationFailure ??= cause
         log.warn('conversation finalization failed', { taskId: active.taskId, runId: active.runId, stage,
           error: cause instanceof Error ? cause.message : String(cause) })
+        return false
       }
     }
     if (active.control !== 'none' || failure) {
       for (const [toolId, tool] of this.options.events.pendingSideEffects(active.runId)) {
+        emittedPendingSideEffect = true
         await persist('side-effect-evidence', () => this.options.events.enqueue({
           taskId: active.taskId,
           runId: active.runId,
@@ -1567,30 +1585,7 @@ export class ConversationExecutor {
         }))
       }
     }
-    if (runCreated) {
-      if (queued.degradedRecovery) {
-        await persist('recovery-event', () => this.options.events.enqueue({
-          taskId: active.taskId,
-          runId: active.runId,
-          subscriptionId: active.subscriptionId,
-          sequence: 0,
-          type: outcome === 'completed' ? 'recovery_finished' : 'recovery_failed',
-          occurredAt: Date.now(),
-          data: { degradedRecovery: true, replayedTools: false, error },
-        }))
-      }
-      await persist('outcome-event', () => this.options.events.enqueue({
-        taskId: active.taskId,
-        runId: active.runId,
-        subscriptionId: active.subscriptionId,
-        sequence: 0,
-        type: `run_${outcome}`,
-        occurredAt: Date.now(),
-        data: outcome === 'failed' ? { error, ...(diagnosticAvailable ? { diagnosticAvailable: true } : {}),
-          ...(failure instanceof StandaloneSkillRunError && error === failure.message ? { standaloneSkillFailure: true } : {}) }
-          : error ? { error } : null,
-      }))
-    }
+
     let buffered: string | undefined
     if ((active.control === 'priority-interrupt' || active.control === 'discard-interrupt') && runCreated) {
       await persist('event-drain-before-context-rollback', () => this.options.events.drain(active.taskId))
@@ -1639,6 +1634,7 @@ export class ConversationExecutor {
         }
       }
     } else {
+      await persist('event-drain-before-response', () => this.options.events.drain(active.taskId))
       buffered = this.options.events.takeResponse(active.runId)
     }
     const response = active.control === 'discard-interrupt'
@@ -1666,21 +1662,28 @@ export class ConversationExecutor {
         content: response,
         createdAt: Date.now(),
       }
-      await persist('conversation-message', () => this.conversationStore(scope, active.taskId).appendMessage(message))
+      const messageSaved = await persist('conversation-message', () => this.conversationStore(scope, active.taskId).appendMessage(message))
+      if (!messageSaved && workSucceeded) saveError = true
     }
     if (finalizationFailure && active.control === 'none') {
       outcome = 'failed'
       error = RUNTIME_FAILURE_MESSAGES.STORAGE_FAILED
+      if (workSucceeded) saveError = true
     }
+
+    // Commit the durable run outcome BEFORE publishing terminal timeline events so
+    // timeline, run record, and task status never diverge into a three-way conflict.
+    let runFinishCommitted = !runCreated || !scope || !this.options.taskRunStore
     if (runCreated && scope && this.options.taskRunStore) {
       try {
-        const changed = await this.options.taskRunStore.finish(scope, active.taskId, active.runId, outcome, error)
+        const changed = await retryFinalization(() => this.options.taskRunStore!.finish(scope, active.taskId, active.runId, outcome, error))
         // finish() is idempotent. A retry must use the already durable outcome.
         const record = changed ? null : await this.options.taskRunStore.get(scope, active.taskId, active.runId)
         if (record && record.outcome !== 'running') {
           outcome = record.outcome
           error = record.error ?? undefined
         }
+        runFinishCommitted = true
       } catch (cause) {
         log.warn('conversation run finish failed', { taskId: active.taskId, runId: active.runId,
           error: cause instanceof Error ? cause.message : String(cause) })
@@ -1688,13 +1691,104 @@ export class ConversationExecutor {
         if (record && record.outcome !== 'running') {
           outcome = record.outcome
           error = record.error ?? undefined
+          runFinishCommitted = true
         } else if (active.control === 'none') {
           outcome = 'failed'
           error = RUNTIME_FAILURE_MESSAGES.STORAGE_FAILED
+          if (workSucceeded) saveError = true
         }
       }
     }
+
+    if (runCreated && runFinishCommitted) {
+      if (queued.degradedRecovery) {
+        await persist('recovery-event', () => this.options.events.enqueue({
+          taskId: active.taskId,
+          runId: active.runId,
+          subscriptionId: active.subscriptionId,
+          sequence: 0,
+          type: outcome === 'completed' ? 'recovery_finished' : 'recovery_failed',
+          occurredAt: Date.now(),
+          data: { degradedRecovery: true, replayedTools: false, error },
+        }))
+      }
+      const terminalEmitted = await persist('outcome-event', () => this.options.events.enqueue({
+        taskId: active.taskId,
+        runId: active.runId,
+        subscriptionId: active.subscriptionId,
+        sequence: 0,
+        type: `run_${outcome}`,
+        occurredAt: Date.now(),
+        data: outcome === 'failed' ? { error, ...(diagnosticAvailable ? { diagnosticAvailable: true } : {}),
+          ...(failure instanceof StandaloneSkillRunError && error === failure.message ? { standaloneSkillFailure: true } : {}) }
+          : error ? { error } : null,
+      }))
+      if (!terminalEmitted && workSucceeded) saveError = true
+      if (scope && this.options.taskRunStore) {
+        await this.options.events.drain(active.taskId).catch(() => undefined)
+        this.options.taskRunStore.events.forgetRun(scope, active.taskId, active.runId)
+      }
+    }
+
     if (this.options.workers.isCurrent(active)) {
+      const currentTask = await this.options.taskManager.getTask(active.taskId).catch(() => null)
+      const generatedFiles = currentTask
+        ? Math.max(0, currentTask.files.length - (baseline?.initialFileCount ?? 0))
+          + Math.max(0, (currentTask.cloudDocuments?.length ?? 0) - (baseline?.initialCloudDocCount ?? 0))
+        : 0
+      const hasArtifacts = generatedFiles > 0 || Boolean(response?.trim())
+
+      let outcomeSummary: WorkOutcomeSummary | null = null
+      if (!queued.scriptSummary) {
+        if (saveError) {
+          outcomeSummary = {
+            state: 'save-error',
+            label: workOutcomeLabel('save-error', hasArtifacts),
+            detail: generatedFiles > 0
+              ? `本轮已生成 ${generatedFiles} 个文件，但最终状态保存异常；已保留全部成果，请先核对成果再决定是否重试。`
+              : hasArtifacts
+                ? '本轮已完成并生成回复，但最终状态保存异常；已保留已有内容，请先核对再决定是否重试。'
+                : '本轮执行已完成，但最终状态保存异常；请核对记录后再决定是否重试。',
+            hasArtifacts,
+            persistenceIssue: true,
+          }
+        } else if (outcome === 'failed') {
+          const failureCode = failure ? runtimeFeedback(failure).code : undefined
+          if (emittedPendingSideEffect || failureCode === 'SIDE_EFFECT_UNCONFIRMED') {
+            outcomeSummary = {
+              state: 'needs-verification',
+              label: workOutcomeLabel('needs-verification', hasArtifacts),
+              detail: generatedFiles > 0
+                ? `已生成 ${generatedFiles} 个文件，但外部操作结果尚未确认；请先核实实际结果，避免重复发送。`
+                : '外部操作结果尚未确认，请先核实实际结果后再决定是否重试。',
+              hasArtifacts,
+            }
+          } else if (hasArtifacts) {
+            outcomeSummary = {
+              state: 'partial',
+              label: workOutcomeLabel('partial', true),
+              detail: generatedFiles > 0
+                ? `已保留本轮生成的 ${generatedFiles} 个文件，后续步骤执行失败。`
+                : '已保留本轮已生成的回复内容，后续步骤执行失败。',
+              hasArtifacts: true,
+            }
+          } else {
+            outcomeSummary = {
+              state: 'failed',
+              label: workOutcomeLabel('failed', false),
+              ...(error ? { detail: error } : {}),
+              hasArtifacts: false,
+            }
+          }
+        } else if (outcome === 'completed') {
+          outcomeSummary = {
+            state: 'completed',
+            label: workOutcomeLabel('completed', hasArtifacts),
+            hasArtifacts,
+          }
+        }
+      }
+
       // Result-analysis is optional. Its failed or stopped model turn must not replace a completed source run with a failure.
       const nextStatus = queued.scriptSummary ? TaskStatus.COMPLETED : outcome === 'interrupted'
         ? TaskStatus.INTERRUPTED
@@ -1703,7 +1797,13 @@ export class ConversationExecutor {
           : outcome === 'failed'
             ? TaskStatus.FAILED
             : TaskStatus.COMPLETED
-      await this.options.taskManager.settleTaskRun(active.taskId, active.runId, nextStatus, queued.scriptSummary ? undefined : error)
+      await retryFinalization(() => this.options.taskManager.settleTaskRun(
+        active.taskId,
+        active.runId,
+        nextStatus,
+        queued.scriptSummary ? undefined : error,
+        queued.scriptSummary ? undefined : outcomeSummary,
+      ))
       if (outcome === 'completed' && finishBrowserTurn) {
         await cleanupRun(active.taskId, active.runId, [['browser-turn', finishBrowserTurn]])
       }

@@ -11,6 +11,7 @@ import { scheduledWechatFileTargets, scheduledWechatItemKey, type ScheduledWecha
 import { WECHAT_SEND_TOOL } from '../../src/shared/wechat-connector'
 import { scheduledReportRecipients } from '../../src/shared/scheduled-report-recipients'
 import { scheduledQueryMatches, scheduledQueryRange } from '../domain/scheduled-query-args'
+import { sanitizeScheduledModelText } from '../domain/scheduled-failure-evidence'
 import { scheduledMetricsFrom, scheduledValueAtPath } from '../domain/scheduled-metrics'
 import { z } from 'zod'
 export { scheduledFilePublicationTool }
@@ -272,15 +273,17 @@ export class ScheduledOperations {
           !run.wechatIntent || run.input.goal !== definition.input.goal || JSON.stringify(run.wechatIntent) !== JSON.stringify(definition.wechatIntent))) return undefined
       return run
     }
-    const recordBlocked: NonNullable<ScheduledToolExecution['recordBlocked']> = async (tool, reason, browserHttpStatus) => {
+    const recordBlocked: NonNullable<ScheduledToolExecution['recordBlocked']> = async (tool, reason, browserHttpStatus, target) => {
       const safeTool = /^[a-z0-9_]{1,120}$/i.test(tool) ? tool : 'scheduled_unsupported_tool'
-      const key = createHash('sha256').update(JSON.stringify(['scheduled-blocked', safeTool, reason])).digest('hex')
+      const safeTarget = target ? sanitizeScheduledModelText(target, 240) : undefined
+      const key = createHash('sha256').update(JSON.stringify(['scheduled-blocked', safeTool, reason, ...(safeTarget ? [safeTarget] : [])])).digest('hex')
       await this.repository.update(scope, data => {
         const run = occurrence(data)
         if (!currentOwner() || !run || !['launching', 'running', 'cancelling'].includes(run.status)) return
         const operations = run.operations ??= []
         if (operations.length < 256 && !operations.some(item => item.key === key)) operations.push({
           key, tool: safeTool, status: 'not-executed', reason,
+          ...(safeTarget ? { target: safeTarget } : {}),
           ...(browserHttpStatus !== undefined ? { browserHttpStatus } : {}),
         })
       })

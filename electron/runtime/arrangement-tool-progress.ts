@@ -102,8 +102,10 @@ function trackDingTalkRecipients() {
         if (name) pending.set(entry.id, name)
       } else if (entry?.kind === 'contact-result' && pending.get(entry.id) === entry.target) {
         pending.delete(entry.id)
-        if (!names.has(entry.recipient)) names.set(entry.recipient, entry.target)
-        else if (names.get(entry.recipient) !== entry.target) names.set(entry.recipient, undefined)
+        for (const recipient of entry.recipients) {
+          if (!names.has(recipient)) names.set(recipient, entry.target)
+          else if (names.get(recipient) !== entry.target) names.set(recipient, undefined)
+        }
       }
     },
     nameFor: (id: string) => names.get(id),

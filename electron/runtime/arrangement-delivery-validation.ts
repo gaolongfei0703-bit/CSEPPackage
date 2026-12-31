@@ -1,6 +1,6 @@
 import { validateDeliveryFiles, type DeliveryFileOptions } from '../data/arrangement-delivery-files'
 import { buildDeliveryCorrection, DeliveryExecutionError, externalOutcomeUncertainCode, parseDeliverySubmission, usesActualDeliveryFilename,
-  type DeliveryIssue, type DeliverySubmission, type DeliverySubmissionResult, type NodeDeliveryProgress } from '../domain/arrangement-delivery'
+  type DeliveryIssue, type DeliverySubmission, type DeliverySubmissionResult, type NodeDeliveryProgress, type SentAttachmentContext } from '../domain/arrangement-delivery'
 import { ArrangementMediaRecoveryError, ArrangementMediaSubmissionError, type ArrangementMediaSession } from '../domain/arrangement-media-runtime'
 import type { ArrangementNode } from '../domain/arrangement-plan'
 import { runtimeFeedback } from '../errors/runtime-feedback'
@@ -31,6 +31,7 @@ export interface ArrangementDeliveryValidationOptions {
   fileOptions: DeliveryFileOptions
   mediaSession?: ArrangementMediaSession
   scheduled?: boolean
+  getSentAttachments?(): readonly SentAttachmentContext[]
   getProgress(): NodeDeliveryProgress
   saveProgress(progress: NodeDeliveryProgress): Promise<void>
   checkControl(): void
@@ -38,10 +39,11 @@ export interface ArrangementDeliveryValidationOptions {
   onChecked(check: ArrangementDeliveryCheck): Promise<void>
 }
 
-export function buildArrangementDeliveryCorrection(issues: readonly DeliveryIssue[], node: ArrangementNode, mediaAssets?: MediaAssets, scheduled = false): string {
+export function buildArrangementDeliveryCorrection(issues: readonly DeliveryIssue[], node: ArrangementNode, mediaAssets?: MediaAssets, scheduled = false,
+  sentAttachments?: readonly SentAttachmentContext[]): string {
   const artifacts = mediaAssets === undefined ? ''
     : `\n【主进程已核验的媒体资产】\n${JSON.stringify(mediaAssets)}\n仅从这些原任务资产选择交付，不等待、不重新生成。`
-  return buildDeliveryCorrection(issues, node, scheduled) + artifacts
+  return buildDeliveryCorrection(issues, node, scheduled, sentAttachments) + artifacts
 }
 
 export function resolveArrangementNodeFailure(error: unknown, interrupted: boolean, terminalMediaFailure: boolean): { message: string; terminal: boolean } {
@@ -222,6 +224,6 @@ export class ArrangementDeliveryValidation {
       return { status: 'failed', stage: 'decision', error: new DeliveryCorrectionStopped(`已停止自动纠错。${reason}`) }
     }
     const mediaAssets = await this.options.mediaSession?.artifactSummary()
-    return { status: 'correction', continueWith: buildArrangementDeliveryCorrection(this.progress.issues, this.options.node, mediaAssets, this.options.scheduled) }
+    return { status: 'correction', continueWith: buildArrangementDeliveryCorrection(this.progress.issues, this.options.node, mediaAssets, this.options.scheduled, this.options.getSentAttachments?.()) }
   }
 }

@@ -10,7 +10,7 @@ import { isManualRetryStatus, manualRetryRestriction, scheduledRunRecordedAt, sc
 import { ownsScheduledDefinition } from '../../../shared/scheduled-creation'
 import type { EnterpriseWorkspace } from '../../../features/enterprise/useEnterpriseWorkspace'
 import type { ScheduledTasksModel } from '../../../features/enterprise/use-scheduled-tasks'
-import { definitionLabel, recurrenceLabel, runActions, scheduledNotice, scheduledRunPresentation, scheduledTaskRestrictions, scheduledTaskRuns, scheduleTime } from '../../../features/enterprise/scheduled-task-model'
+import { definitionLabel, recurrenceLabel, runActions, scheduledNotice, scheduledOutcomePresentation, scheduledRunPresentation, scheduledTaskRestrictions, scheduledTaskRuns, scheduleTime } from '../../../features/enterprise/scheduled-task-model'
 import { scheduledCreationLabels } from '../../../features/enterprise/scheduled-task-home'
 import { EmployeeFace } from '../EmployeeFace'
 import { ScheduledTaskConfiguration, ScheduledTaskPlan } from './ScheduledTaskConfiguration'
@@ -45,6 +45,8 @@ export function ScheduledTaskDetail({ definition, workspace, model, onDelete }: 
   const operation = command?.pending ? command.action : undefined
   const { active, busyReason, editReason } = scheduledTaskRestrictions(runs, operation)
   const selected = runs.find(run => run.id === route.runId) ?? runs[0]
+  const selectedWork = selected ? workspace.works.find(work => work.id === selected.taskId) : undefined
+  const selectedOutcome = selected ? scheduledOutcomePresentation(selected, selectedWork?.arrangementExecution, selectedWork?.deliverables) : null
   const notice = selected && scheduledNotice(selected)
   const needsLogin = tab === 'history' && selected?.operations?.some(item => item.reason === 'website-authentication-required')
   const sourceInput = needsLogin ? selected.input : definition.input
@@ -169,6 +171,11 @@ export function ScheduledTaskDetail({ definition, workspace, model, onDelete }: 
                 <h3><Activity size={16} aria-hidden />{scheduleTime(scheduledRunRecordedAt(selected), selected.input.timezone)}{manualRunSuffix(selected)}</h3>
                 <RunStatus run={selected} />
               </header>
+              {selectedOutcome && selectedOutcome.state !== 'completed' && selectedOutcome.state !== 'failed' ? (
+                <div className="ent-sch-notice" role="status">
+                  <strong>{selectedOutcome.label}</strong>{selectedOutcome.detail ? `：${selectedOutcome.detail}` : ''}
+                </div>
+              ) : null}
               {notice ? <div className={`ent-sch-notice ${scheduledRunPresentation(selected).tone === 'failed' ? 'error' : ''}`}>{notice}</div> : null}
               {selected.status === 'waiting_auth' ? <p className="ent-sch-help">请恢复登录与授权后重新检查。尚未启动的任务仍受启动期限限制。</p> : selected.status === 'waiting_approval' ? <p className="ent-sch-help">旧版执行进入了等待审批状态，调度器会停止本次等待，不会自动放行。</p> : null}
               <div className="ent-sch-actions">

@@ -7,6 +7,7 @@ import type { ApiDiagnostic } from '../../../src/shared/api-diagnostic'
 import { RUNTIME_FAILURE_MESSAGES, type RuntimeFailureCode } from '../../../src/shared/runtime-feedback'
 import { gatewayDecision, gatewaySdkErrorBody, gatewaySdkStreamFailureMessage, type GatewayRetryMetadata } from '../../errors/gateway-response-error'
 import { ResponsesCallError, ResponsesCallStream, type ResponsesCallObservation } from './responses-call-id'
+import { ChatCompletionsCallError, ChatCompletionsCallStream } from './chat-completions'
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
 const errorEvents = new Set(['error', 'response.failed', 'response.error', 'response.cancelled', 'response.canceled'])
@@ -271,6 +272,7 @@ export async function guardGatewayResponse(response: Response, options: {
     else queue.push(wire)
   }
   const calls = protocol === 'responses' ? new ResponsesCallStream(MAX_FRAME_BYTES, options.onCallIdObservation) : undefined
+  const chatCalls = protocol === 'chat/completions' ? new ChatCompletionsCallStream(MAX_FRAME_BYTES, options.onCallIdObservation) : undefined
   let messageStarted = false
   let messageStopReason = false
   let chatFinishReason = false
@@ -316,6 +318,9 @@ export async function guardGatewayResponse(response: Response, options: {
         if (event.data.trim() === '[DONE]') {
           sawTrailer = true
           if (chatFinishReason) {
+            for (const frame of chatCalls?.flush() ?? []) {
+              enqueueFrame(`data: ${frame.replace(/\n/g, '\ndata: ')}\n\n`)
+            }
             complete = true
             queue.push('data: [DONE]\n\n')
           }
@@ -326,12 +331,20 @@ export async function guardGatewayResponse(response: Response, options: {
           return
         }
         const choices = Array.isArray(item.choices) ? item.choices : undefined
-        if (choices?.some(choice => typeof errorRecord(choice)?.finish_reason === 'string' && String(errorRecord(choice)?.finish_reason).trim().length > 0)) {
+        const hasFinishReason = Boolean(choices?.some(choice => typeof errorRecord(choice)?.finish_reason === 'string' && String(errorRecord(choice)?.finish_reason).trim().length > 0))
+        if (hasFinishReason) {
           chatFinishReason = true
           complete = true
         }
         options.onResponseEvent?.()
-        enqueueFrame(`data: ${event.data.replace(/\n/g, '\ndata: ')}\n\n`)
+        try {
+          for (const frame of chatCalls!.accept(item, event.data, hasFinishReason)) {
+            enqueueFrame(`data: ${frame.replace(/\n/g, '\ndata: ')}\n\n`)
+          }
+        } catch (error) {
+          if (!(error instanceof ChatCompletionsCallError)) throw error
+          failure = error
+        }
         return
       }
       if (!calls) {
@@ -427,6 +440,10 @@ export async function guardGatewayResponse(response: Response, options: {
           } else if (failure instanceof ResponsesCallError) {
             options.onCallIdObservation?.({ stage: 'error', callIdState: failure.state, outputIndex: failure.outputIndex,
               itemId: failure.itemId, callId: failure.callId })
+            report('sse', { message: failure.message, httpStatus: response.status, retryable: false })
+          } else if (failure instanceof ChatCompletionsCallError) {
+            options.onCallIdObservation?.({ stage: 'error', callIdState: failure.state, outputIndex: failure.outputIndex,
+              callId: failure.callId })
             report('sse', { message: failure.message, httpStatus: response.status, retryable: false })
           } else if (failure) {
             const diagnostic = await readApiDiagnostic(new Response(null, { headers: response.headers }), operation, { secrets: options.secrets })

@@ -260,4 +260,20 @@ describe('node final delivery protocol', () => {
     const eitherPng = { ...node, deliverables: [{ ...node.deliverables![0]!, format: 'png', path: 'deliverables/poster.png', artifact: { kind: 'image' as const, source: 'either' as const } }] }
     assert.equal(deliveryPlanIssues([eitherPng]).some(issue => issue.code === 'MEDIA_FORMAT_UNSUPPORTED'), false)
   })
+  it('tells scheduled workers to resend repaired files when an older version was already sent externally', () => {
+    const fileIssues = [{ code: 'FILE_TOO_LARGE', message: '单个 XML 超过 8 MiB', deliverableId: 'report', path: 'deliverables/report.txt' }]
+    const sent = [{ deliverableId: 'report', path: 'deliverables/report.txt' }]
+    const prompt = buildDeliveryCorrection(fileIssues, node, true, sent)
+    assert.match(prompt, /【需同步重发的外部附件】/)
+    assert.match(prompt, /修复保存后必须重新发送新版文件并核实发送状态/)
+    assert.doesNotMatch(prompt, /仅修复下面列出的本节点普通文件，保留其他有效成果。/)
+
+    const unrelatedSent = [{ deliverableId: 'other', path: 'deliverables/other.txt' }]
+    const normalPrompt = buildDeliveryCorrection(fileIssues, node, true, unrelatedSent)
+    assert.doesNotMatch(normalPrompt, /【需同步重发的外部附件】/)
+    assert.match(normalPrompt, /仅修复下面列出的本节点普通文件，保留其他有效成果。/)
+
+    const nonScheduledPrompt = buildDeliveryCorrection(fileIssues, node, false, sent)
+    assert.doesNotMatch(nonScheduledPrompt, /【需同步重发的外部附件】/)
+  })
 })

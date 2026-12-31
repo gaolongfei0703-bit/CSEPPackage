@@ -119,7 +119,7 @@ inputSelection 是选图意图；当前每项需求只解析一个明确来源�
 ## 五、最终输出
 
 ${node.deliverables?.length === 0 ? '本节点不交付文件，finalDeliverables 返回 []，不要创建占位文件。summary 直接返回实际结果，而不只是描述做了什么。' : '所有规定交付物必须真实生成，并保存至指定工作区路径。不得虚构文件或用文字代替规定成果。'}
-外部工作应依据真实工具结果和操作回执，区分已确认、仅受理和结果未知。必要查询或操作未完成或无法核实时，在 summary 写明原因并增加 "externalWorkBlocked": true；不得重复提交结果不明的请求。
+外部工作应依据真实工具结果和操作回执，区分已确认、仅受理和结果未知。必要查询或操作未完成或无法核实时，在 summary 写明原因、增加 "externalWorkBlocked": true 并在 "unverifiedItems" 列出具体待核实项；若任务不要求外部发送或写入，不要填写该标记。不得重复提交结果不明的请求。
 ${mediaDeliverables.length ? '标记为 media-output 的图片或视频交付物必须来自本节点已保存的媒体资产。结束 JSON 的 mediaDeliverables 必须为每个此类交付物填写明确的 deliverableId 和媒体工具返回的 artifactId；不得猜测 ID、使用其他节点未声明的资产或提交本地路径。媒体最终文件由主进程根据映射保存到指定路径，不得自行写入或覆盖计划中的媒体路径。' : ''}
 
 节点工作结束后，按实际结果返回以下严格 JSON；有文件要求时以实际保存和验收为准。

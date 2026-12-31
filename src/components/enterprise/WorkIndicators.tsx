@@ -17,7 +17,12 @@ const STATUS = {
 export function workStatusLabel(work: WorkItem): string {
   if (work.planningDraft) return work.planningDraft.status === 'planning' ? '正在规划'
     : work.status === 'failed' ? '规划失败' : work.status === 'paused' ? '已取消规划' : work.nextUserAction ?? '正在准备规划';
-  return scriptJobSummaryText(work.backgroundSummary) || STATUS[workStatusIndicator(work)].label
+  const background = scriptJobSummaryText(work.backgroundSummary)
+  if (background) return background
+  if (!work.isActive && work.outcomeSummary && ['save-error', 'needs-verification', 'partial'].includes(work.outcomeSummary.state)) {
+    return work.outcomeSummary.label
+  }
+  return STATUS[workStatusIndicator(work)].label
 }
 
 export function workTypeLabel(workType: WorkItem['workType']): string {

@@ -153,6 +153,8 @@ export interface ClientTask {
   /** Present only when a start attempt failed before a run was admitted. */
   executionHealth?: ClientTaskExecutionHealth
   startFailureAt?: number | null
+  /** Structured outcome classification across completed, partial, unverified, save-error, and failed runs. */
+  outcomeSummary?: import('./work-outcome').WorkOutcomeSummary | null
   /** Query projection only; raw runtime events may omit this field. */
   workType?: WorkTypeReadResult
 }

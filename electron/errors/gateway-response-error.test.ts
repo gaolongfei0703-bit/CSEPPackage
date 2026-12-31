@@ -238,3 +238,28 @@ it('classifies platform member admission and retains safe concurrency details', 
   })
   assert.equal(gatewaySdkErrorBody({ httpStatus: 400, headers: { 'X-Compute-Status': '413' }, message: 'Too many tokens' }).error.message, RUNTIME_FAILURE_MESSAGES.MODEL_REQUEST_TOO_LARGE)
 })
+
+it('treats proxy-wrapped tool_call_id and tool_use_id pairing errors as non-retryable invalid requests', async () => {
+  for (const error of [
+    { message: 'messages.14.tool_call_id: 工具结果必须提供 tool_call_id' },
+    { param: 'messages[4].tool_call_id', message: 'Missing required parameter' },
+    { message: 'An assistant message with "tool_calls" must be followed by tool messages responding to each "tool_call_id".' },
+    { message: 'unexpected tool_use_id found in tool_result blocks: tool_result without corresponding tool_use' },
+    { code: 'INVALID_TOOL_MESSAGE', message: 'Tool message rejected' },
+  ]) {
+    const diagnostic = await readApiDiagnostic(Response.json({ error: { code: 'UPSTREAM_ERROR', body: JSON.stringify({ error }) } }, { status: 502 }))
+    assert.equal(gatewayFailureMessage(diagnostic), RUNTIME_FAILURE_MESSAGES.MODEL_INVALID_REQUEST)
+    assert.equal(gatewayDisallowsRetry(diagnostic), true)
+    assert.deepEqual(gatewayRetryMetadata(diagnostic), { reasonCode: 'MODEL_INVALID_REQUEST' })
+  }
+})
+
+it('recognizes 1M-window input token count overflow without requiring sdkOverflow helper', () => {
+  const diagnostic = {
+    httpStatus: 400,
+    body: { error: { message: 'The input token count (1062051) exceeds the maximum number of tokens allowed (1048576)' } },
+  }
+  assert.equal(gatewayFailureMessage(diagnostic), RUNTIME_FAILURE_MESSAGES.MODEL_CONTEXT_EXCEEDED)
+  assert.equal(gatewayDisallowsRetry(diagnostic), false)
+  assert.equal(gatewaySdkErrorBody(diagnostic).error.message, 'maximum context length exceeded')
+})

@@ -13,11 +13,14 @@ export function enterWorkHubRoute(state: WorkHubState, route: AppRoute): WorkHub
 }
 
 export type StatusIndicator = 'running' | 'attention' | 'completed' | 'failed' | 'paused' | 'unstarted' | 'queued'
-export function workStatusIndicator(work: Pick<WorkItem, 'status' | 'queuedAt' | 'isActive' | 'currentRunStartedAt' | 'backgroundSummary'>): StatusIndicator {
+export function workStatusIndicator(work: Pick<WorkItem, 'status' | 'queuedAt' | 'isActive' | 'currentRunStartedAt' | 'backgroundSummary' | 'outcomeSummary'>): StatusIndicator {
   if (work.status === 'waiting-user') return 'attention'
   if (work.status === 'waiting-employee') return 'attention'
   if (work.backgroundSummary?.needsReview) return 'attention'
   if (work.backgroundSummary?.active) return work.backgroundSummary.active === work.backgroundSummary.queued && !work.isActive ? 'queued' : 'running'
+  if (!work.isActive && work.outcomeSummary && ['save-error', 'needs-verification', 'partial'].includes(work.outcomeSummary.state)) {
+    return 'attention'
+  }
   if (work.status === 'failed') return 'failed'
   if (work.status === 'completed') return 'completed'
   if (work.status === 'paused') return 'paused'

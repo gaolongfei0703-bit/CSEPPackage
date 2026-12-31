@@ -129,8 +129,9 @@ import { scriptJobToolNames, scriptJobTools } from './pi-script-job-tools'
 import { modelPayloadText, readableTraceValue, traceModelStream } from './pi-model-trace'
 import { fetchWithModelDiagnostics } from './model-transport-diagnostics'
 import { guardGatewayResponse, isProtocolUnsupportedFailure } from './gateway-response'
-import { claudeGatewayBaseUrl, prepareMessagesHistory } from './claude-messages'
-import { chatCompletionsSubmissionTool, normalizeChatCompletionsPayload, prepareChatCompletionsHistory } from './chat-completions'
+import { claudeGatewayBaseUrl, MessagesInputError, normalizeMessagesPayload, prepareMessagesHistory, summarizeMessagesPayload } from './claude-messages'
+import { ChatCompletionsInputError, chatCompletionsSubmissionTool, normalizeChatCompletionsPayload, prepareChatCompletionsHistory, summarizeChatCompletionsMessages } from './chat-completions'
+import { compactToolResultHistory, computeWireFingerprint, RejectedRequestGuard, safeguardCompactionPreparation, sanitizeSessionMessages } from './pi-history-compaction'
 import { normalizeHistoryIds, rejectedHistory, withHistoryRecovery } from './responses-history'
 import { callIdTrace, ResponsesInputError, summarizeResponsesInput, validateResponsesInput } from './responses-call-id'
 import { ToolBatch } from './pi-tool-batch'
@@ -1090,6 +1091,23 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
   } : undefined
   const gatewayPayload: ExtensionFactory = pi => {
     // Request bodies and timings are observed at the provider boundary, including compaction.
+    pi.on('session_before_compact', event => {
+      const adjusted = safeguardCompactionPreparation(event)
+      if (adjusted.adjustedCutPoint || adjusted.boundedHistoryMessages || adjusted.boundedTurnPrefixMessages || adjusted.boundedPreviousSummary) {
+        log.info('compaction preparation safeguarded', {
+          runId: config.runId,
+          taskTitle: config.taskTitle,
+          nodeTitle: config.nodeTitle,
+          reason: event.reason,
+          ...adjusted,
+        })
+        void config.modelTrace?.({
+          phase: '',
+          kind: 'status',
+          text: `上下文压缩前已执行安全裁剪与边界校验\n${readableTraceValue({ reason: event.reason, ...adjusted })}`,
+        }).catch(() => undefined)
+      }
+    })
     pi.on('message_end', event => {
       const response = event.message
       if (response.role !== 'assistant') return
@@ -2132,6 +2150,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
 
     const modelRuntime = await ModelRuntime.create({ modelsPath: null })
     const retryWait = new GatewayRetryWait()
+    const rejectedRequestGuard = new RejectedRequestGuard()
     const settingsManager = SettingsManager.inMemory({
       // The request boundary applies the one cancellable delay; Pi must not sleep again.
       retry: { enabled: true, maxRetries: MAX_RUN_AUTO_RETRIES, baseDelayMs: 0, provider: { maxRetries: 0 } },
@@ -2229,6 +2248,40 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                   ? compactVirtualDesktopHistory(config.browserWorkspace ? compactBrowserHistory(context.messages) : context.messages)
                   : config.browserWorkspace ? compactBrowserHistory(context.messages) : context.messages,
               )
+              const sanitized = sanitizeSessionMessages(history)
+              history = sanitized.messages
+              if (
+                sanitized.repaired.repairedToolCallIds > 0
+                || sanitized.repaired.droppedOrphanToolResults > 0
+                || sanitized.repaired.synthesizedMissingToolResults > 0
+              ) {
+                log.warn('repaired session tool history before request', {
+                  runId: config.runId,
+                  model: config.modelId,
+                  protocol,
+                  ...sanitized.repaired,
+                })
+              }
+              if (baseRequestKind !== 'compaction') {
+                const toolBytes = requestTools?.length ? JSON.stringify(requestTools).length : 0
+                const overheadTokens = Math.ceil(((systemPrompt?.length ?? 0) + toolBytes) / 4)
+                const compacted = compactToolResultHistory(history, { overheadTokens })
+                history = compacted.messages
+                if (compacted.compactedToolResults > 0 || compacted.omittedImages > 0 || compacted.truncatedAssistants > 0 || compacted.truncatedUsers > 0) {
+                  log.info('compacted tool result history for outbound request', {
+                    runId: config.runId,
+                    model: config.modelId,
+                    protocol,
+                    estimatedTokensBefore: compacted.estimatedTokensBefore,
+                    estimatedTokensAfter: compacted.estimatedTokensAfter,
+                    compactedToolResults: compacted.compactedToolResults,
+                    omittedImages: compacted.omittedImages,
+                    truncatedAssistants: compacted.truncatedAssistants,
+                    truncatedToolArgs: compacted.truncatedToolArgs,
+                    truncatedUsers: compacted.truncatedUsers,
+                  })
+                }
+              }
               // Keep turn data in the user role for egress masking, but never write it to the session or compaction summary.
               const currentTurnContext = turnContext
               if (currentTurnContext && baseRequestKind !== 'compaction') {
@@ -2264,7 +2317,8 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                       message.model !== effectiveModel.id && message.content.some(part => part.type === 'toolCall')) {
                     return { ...message, model: effectiveModel.id, content: message.content.filter(part => part.type !== 'thinking').map(part => {
                       if (part.type === 'text') return { type: 'text' as const, text: part.text }
-                      const [id] = part.id.split('|')
+                      const [prefix] = part.id.split('|')
+                      const id = prefix?.trim() || part.id
                       switchedCalls.set(part.id, id)
                       return { ...part, id }
                     }) }
@@ -2311,6 +2365,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
               const outputBudgetSource = isMessages ? 'client' : 'platform'
               const requestRecord: typeof record = entry => record({ ...entry, requestId, requestNumber: number })
               let sentPayload: unknown
+              let currentWireFingerprint: string | undefined
               let clientRestore: ClientRestore | undefined
               let hidePrivacyTrace = false
               let onPrivacyDispatch: (() => void) | undefined
@@ -2333,15 +2388,31 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                   try {
                     const candidate = replacement === undefined ? payload : replacement
                     normalized = isMessages
-                      ? candidate
+                      ? normalizeMessagesPayload(candidate, {
+                          onRepair: repair => {
+                            log.warn('repaired Claude Messages tool history', { ...fields, traceRequestId: requestId, ...repair })
+                            void requestRecord({ phase: '', kind: 'status', text: `Claude Messages 请求工具配对已自动修复\n${readableTraceValue(repair)}` })
+                          },
+                        })
                       : isChatCompletions
-                        ? normalizeChatCompletionsPayload(candidate)
+                        ? normalizeChatCompletionsPayload(candidate, {
+                            onRepair: repair => {
+                              log.warn('repaired Chat Completions tool history', { ...fields, traceRequestId: requestId, ...repair })
+                              void requestRecord({ phase: '', kind: 'status', text: `Chat Completions 请求工具配对已自动修复\n${readableTraceValue(repair)}` })
+                            },
+                          })
                         : normalizeGatewayPayload(candidate)
                   } catch (error) {
                     settingsManager.setRetryEnabled(false)
                     if (error instanceof ResponsesInputError) {
                       log.warn('Responses input rejected', { ...fields, traceRequestId: requestId, code: error.code, reason: error.message })
                       void requestRecord({ phase: '', kind: 'status', text: `Responses 请求未发送 ${error.code}\n${error.message}` })
+                    } else if (error instanceof ChatCompletionsInputError) {
+                      log.warn('Chat Completions input rejected', { ...fields, traceRequestId: requestId, code: error.code, reason: error.message })
+                      void requestRecord({ phase: '', kind: 'status', text: `Chat Completions 请求未发送 ${error.code}\n${error.message}` })
+                    } else if (error instanceof MessagesInputError) {
+                      log.warn('Claude Messages input rejected', { ...fields, traceRequestId: requestId, code: error.code, reason: error.message })
+                      void requestRecord({ phase: '', kind: 'status', text: `Claude Messages 请求未发送 ${error.code}\n${error.message}` })
                     }
                     throw error
                   }
@@ -2359,6 +2430,22 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                     !context.tools?.length && normalized && typeof normalized === 'object' &&
                     verifiedJsonObjectModels.some(candidate => candidate.gatewayUrl === config.gatewayUrl && candidate.modelId === config.modelId)
                     ? { ...normalized, text: { format: { type: 'json_object' } } } : normalized
+                  currentWireFingerprint = computeWireFingerprint(protocol, wire)
+                  const blockedReason = rejectedRequestGuard.blockedReason(protocol, currentWireFingerprint)
+                  if (blockedReason) {
+                    settingsManager.setRetryEnabled(false)
+                    log.warn('blocked duplicate rejected model request', {
+                      ...fields,
+                      traceRequestId: requestId,
+                      reasonCode: blockedReason,
+                    })
+                    void requestRecord({
+                      phase: '',
+                      kind: 'status',
+                      text: `已拦截重复发送的无效模型请求（${blockedReason}），停止原样重试。`,
+                    })
+                    throw new Error(RUNTIME_FAILURE_MESSAGES[blockedReason])
+                  }
                   if (requestKind !== 'compaction') requestOverhead = estimateRequestOverhead(wire)
                   overview = { ...buildGatewayRequestLogFields(wire && typeof wire === 'object' ? wire as Record<string, unknown> : {}, number), outputBudgetSource }
                   if (isResponses) {
@@ -2367,6 +2454,20 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                       text: `Responses 请求 call_id 摘要\n${readableTraceValue(summarizeResponsesInput(input))}` })
                     if (Array.isArray(input)) overview.callIdTraces = input.filter(item => item?.type === 'function_call')
                       .slice(-16).map(item => callIdTrace(item.call_id))
+                  } else if (isChatCompletions && normalized && typeof normalized === 'object' && 'messages' in normalized) {
+                    const summary = summarizeChatCompletionsMessages((normalized as { messages: unknown }).messages)
+                    if (Number(summary.toolCalls) > 0 || Number(summary.toolResults) > 0) {
+                      void requestRecord({ phase: '', kind: 'status',
+                        text: `Chat Completions 请求 tool_call_id 摘要\n${readableTraceValue(summary)}` })
+                      overview.callIdTraces = summary.callIdTraces
+                    }
+                  } else if (isMessages && normalized && typeof normalized === 'object' && 'messages' in normalized) {
+                    const summary = summarizeMessagesPayload(normalized)
+                    if (Number(summary.toolUses) > 0 || Number(summary.toolResults) > 0) {
+                      void requestRecord({ phase: '', kind: 'status',
+                        text: `Claude Messages 请求 tool_use_id 摘要\n${readableTraceValue(summary)}` })
+                      overview.callIdTraces = summary.toolUseIdTraces
+                    }
                   }
                   sentPayload = wire
                   clientRestore?.dispose()
@@ -2468,8 +2569,9 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                         callIdTrace: observation.callId ? callIdTrace(observation.callId) : undefined,
                         source: 'SEP 原始 SSE 回执经客户端边界校验',
                       }
-                      if (code) log.debug('Responses call_id', { runId: config.runId, traceRequestId: requestId, ...detail })
-                      void requestRecord({ phase: '', kind: 'status', text: `Responses 回执 call_id 观测\n${readableTraceValue(detail)}` })
+                      const label = isResponses ? 'Responses' : 'Chat Completions'
+                      if (code) log.debug(`${label} call_id`, { runId: config.runId, traceRequestId: requestId, ...detail })
+                      void requestRecord({ phase: '', kind: 'status', text: `${label} 回执 call_id 观测\n${readableTraceValue(detail)}` })
                     },
                     onFailure: failure => {
                       const { kind, diagnostic } = failure
@@ -2495,6 +2597,9 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                       const stale = isResponses && rejectedHistory({ ...diagnostic, retryable: failure.retryable })
                       const repairing = stale && allowed && !isolated && kind !== 'incomplete' && !init?.signal?.aborted
                         && attempt.recover(sentPayload, requestId)
+                      if (!repairing) {
+                        rejectedRequestGuard.recordFailure(protocol, currentWireFingerprint, failure.metadata.reasonCode)
+                      }
                       if (!repairing && (!retryWait.inspectDiagnostic(diagnostic, failure)
                         || stale
                         || (kind === 'sse' || kind === 'json') && diagnostic.retryable !== true)) settingsManager.setRetryEnabled(false)
@@ -2566,6 +2671,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                 if (emittedStart) continue
                 emittedStart = true
               } else if (event.type === 'done') {
+                if (baseRequestKind !== 'compaction') rejectedRequestGuard.clear()
                 sessionProtocolLocked = true
                 activeRouteIndex = currentIndex
                 if (plan.cacheable) recordVerifiedGatewayProtocol(plan.cacheKey, protocol)

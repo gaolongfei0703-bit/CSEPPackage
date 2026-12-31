@@ -301,3 +301,48 @@ test('finished work does not depend on a query, action or external receipt', () 
   assert.equal(scheduledOperationIssue(run, true), undefined)
   assert.equal(scheduledOperationIssue(run)?.code, 'SCHEDULED_OPERATION_UNKNOWN')
 })
+
+test('reports a stale-attachment mismatch clearly and passes once the repaired file is resent', () => {
+  const oldSha = 'a'.repeat(64)
+  const newSha = 'b'.repeat(64)
+  const run = {
+    plan: {
+      deliverables: [{ id: 'summary' }],
+      completionRequirements: [
+        { kind: 'file', id: 'summary-file', deliverableId: 'summary' },
+        { kind: 'action', id: 'send-summary', tool: 'dingtalk_execute', action: 'chat message send', target: '高龙飞', attachment: { deliverableId: 'summary' } },
+      ],
+    },
+    operations: [
+      { key: '1'.repeat(64), tool: 'dingtalk_execute', dingTalkAction: 'chat message send', target: 'u1', status: 'succeeded' },
+    ],
+  } as unknown as ScheduledOccurrence
+  const execution = {
+    nodes: [{
+      nodeId: 'employee-work', status: 'completed' as const,
+      finalFiles: [{ id: 'summary', path: '数据库表总结.docx', format: 'docx', size: 2889003, sha256: newSha, nodeRunId: 'run-1', validatedAt: 1 }],
+    }],
+  }
+  const staleEvidence = [{
+    tool: 'dingtalk_execute', action: 'chat message send', target: '高龙飞', recipientId: 'u1',
+    nodeRunId: 'run-1', path: 'C:/ws/数据库表总结.docx', sha256: oldSha,
+  }]
+  const staleIssue = scheduledCompletionIssue(run, execution, staleEvidence)
+  assert.equal(staleIssue?.code, 'SCHEDULED_OUTCOME_UNVERIFIED')
+  assert.equal(staleIssue?.action, 'fail')
+  assert.equal(staleIssue?.outcomeUncertain, true)
+  assert.match(staleIssue?.message ?? '', /旧版附件.*不一致/)
+
+  const resentRun = {
+    ...run,
+    operations: [
+      ...run.operations!,
+      { key: '2'.repeat(64), tool: 'dingtalk_execute', dingTalkAction: 'chat message send', target: 'u1', status: 'succeeded' },
+    ],
+  } as unknown as ScheduledOccurrence
+  const repairedEvidence = [
+    ...staleEvidence,
+    { tool: 'dingtalk_execute', action: 'chat message send', target: '高龙飞', recipientId: 'u1', nodeRunId: 'run-1', path: 'C:/ws/数据库表总结.docx', sha256: newSha },
+  ]
+  assert.equal(scheduledCompletionIssue(resentRun, execution, repairedEvidence), undefined)
+})

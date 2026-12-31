@@ -48,6 +48,7 @@ import { ScheduledRunTimepoints } from '../../components/enterprise/scheduled/Sc
 import { ScheduledTaskConfiguration } from '../../components/enterprise/scheduled/ScheduledTaskConfiguration';
 import * as scheduledTaskModel from '../../features/enterprise/scheduled-task-model';
 import * as scheduledTaskState from '../../shared/scheduled-task-state';
+import * as workOutcomeModule from '../../shared/work-outcome';
 import type { ScheduledOccurrence } from '../../shared/scheduled-tasks';
 
 let scheduledRecord: (Pick<ScheduledOccurrence, 'id' | 'definitionId' | 'taskId' | 'status' | 'finishedAt' | 'error' | 'operations'> & { plan: Pick<ScheduledOccurrence['plan'], 'assessmentItems'> }) | undefined;
@@ -102,6 +103,7 @@ const dependencies: Record<string, unknown> = {
   '../../features/enterprise/use-scheduled-tasks': { useScheduledTasks: () => ({ data: scheduledRecord ? { occurrences: [scheduledRecord], definitions: [] } : null, taskCommands: new Map(), error: null, loading: !scheduledRecord }) },
   '../../features/enterprise/scheduled-task-model': scheduledTaskModel,
   '../../shared/scheduled-task-state': scheduledTaskState,
+  '../../shared/work-outcome': workOutcomeModule,
   '../../components/enterprise/scheduled/ScheduledAssessment': { ScheduledAssessment },
   '../../components/enterprise/scheduled/ScheduledResultFollowup': { ScheduledFollowupSource },
   '../../components/enterprise/scheduled/ScheduledRunTimepoints': { ScheduledRunTimepoints },
@@ -1060,6 +1062,89 @@ describe('WorkDetailPage media entry', () => {
     } finally {
       if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window');
       else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow });
+    }
+  });
+
+  it('displays unified 5-state outcome notices for save-error, needs-verification, and partial results', () => {
+    const saveErrorHtml = renderDetail({
+      ...work,
+      status: 'failed',
+      deliverables: [{ id: 'report', name: '周报.md', path: 'C:\\work\\周报.md', note: '', format: 'md' }],
+      outcomeSummary: {
+        state: 'save-error',
+        label: '成果已生成，状态保存异常',
+        detail: '周报.md 已生成，但最终状态保存异常',
+        hasArtifacts: true,
+        persistenceIssue: true,
+      },
+    });
+    assert.match(saveErrorHtml, /aria-label="成果已生成但状态保存异常"/);
+    assert.match(saveErrorHtml, /成果已生成，状态保存异常/);
+    assert.match(saveErrorHtml, /查看产出结果/);
+
+    const needsVerifyHtml = renderDetail({
+      ...work,
+      kind: 'flow',
+      status: 'failed',
+      workType: { state: 'resolved', kind: 'arrangement' },
+      deliverables: [{ id: 'report', name: '日报.md', path: 'C:\\work\\日报.md', note: '', format: 'md', category: 'final' }],
+      outcomeSummary: {
+        state: 'needs-verification',
+        label: '外部结果待核实',
+        detail: '日报.md 已生成，外部操作结果待核实',
+        hasArtifacts: true,
+      },
+    });
+    assert.match(needsVerifyHtml, /aria-label="外部结果待核实"/);
+    assert.match(needsVerifyHtml, /核实后重试/);
+
+    const partialFlowHtml = renderDetail({
+      ...work,
+      kind: 'flow',
+      status: 'failed',
+      workType: { state: 'resolved', kind: 'arrangement' },
+      steps: [
+        { id: 's1', title: '整理数据', employeeId: 'employee-a', employeeName: '员工', input: '', output: '', dependsOn: [], needsConfirm: false, state: 'done' },
+        { id: 's2', title: '发送通知', employeeId: 'employee-a', employeeName: '员工', input: '', output: '', dependsOn: ['s1'], needsConfirm: false, state: 'failed' },
+      ],
+      deliverables: [{ id: 'report', name: '分析报告.md', path: 'C:\\work\\分析报告.md', note: '', format: 'md', category: 'final' }],
+    });
+    assert.match(partialFlowHtml, /aria-label="部分完成"/);
+    assert.match(partialFlowHtml, /分析报告\.md 已生成/);
+    assert.match(partialFlowHtml, /查看产出结果/);
+
+    const scheduledWork: WorkItem = {
+      ...work,
+      kind: 'flow',
+      workType: { state: 'resolved', kind: 'arrangement' },
+      scheduledOrigin: { definitionId: 'schedule', occurrenceId: 'occurrence' },
+      arrangementExecution: {
+        activeRunId: null,
+        status: 'completed',
+        updatedAt: 5,
+        nodes: [{
+          nodeId: 'employee-work',
+          status: 'completed',
+          finalFiles: [{ id: 'report', path: '销售日报.md', format: 'md', size: 120, sha256: 'a'.repeat(64), nodeRunId: 'n1', validatedAt: 5 }],
+        }],
+      },
+    };
+    scheduledRecord = {
+      id: 'occurrence',
+      definitionId: 'schedule',
+      taskId: work.id,
+      status: 'failed',
+      finishedAt: 5,
+      error: { code: 'SCHEDULED_OUTCOME_UNVERIFIED', action: 'fail', outcomeUncertain: true, message: '已有外部操作执行记录，但缺少目标或回执核验' },
+      operations: [{ key: '0'.repeat(64), tool: 'dingtalk_execute', dingTalkAction: 'chat +dm', status: 'succeeded' }],
+      plan: {},
+    };
+    try {
+      const scheduledHtml = renderDetail(scheduledWork);
+      assert.match(scheduledHtml, /外部结果待核实/);
+      assert.match(scheduledHtml, /销售日报\.md 已生成，钉钉发送待核实/);
+    } finally {
+      scheduledRecord = undefined;
     }
   });
 });

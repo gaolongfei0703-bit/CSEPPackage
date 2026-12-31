@@ -415,3 +415,62 @@ test('DingTalk send status and local file digest do not prove the uploaded versi
   assert.equal(assessScheduledRun(schedule, execution, read(dwsAttachmentEvents({ digest: 'f'.repeat(64) })))[1].label, '待核验')
   assert.equal(assessScheduledRun(schedule, execution, read(dwsAttachmentEvents({ digest, sendStatus: 'PROCESSING' })))[1].label, '待核验')
 })
+
+test('verifies DWS chat message send with --user, absolute workspace file, and query-send-status SUCCESS', () => {
+  const docxSha = 'c'.repeat(64)
+  const docxExecution: ArrangementExecutionSnapshot = {
+    activeRunId: null,
+    status: 'completed',
+    updatedAt: 5,
+    nodes: [{
+      nodeId: 'employee-work',
+      status: 'completed',
+      finalFiles: [{ id: 'summary', path: '数据库表总结.docx', format: 'docx', size: 8_145_802, sha256: docxSha, nodeRunId: 'node-run', validatedAt: 5 }],
+    }],
+  }
+  const absPath = 'C:/work/scheduled-1/数据库表总结.docx'
+  const events: TaskExecutionEvent[] = [
+    { taskId: 'task', runId: 'node-run', subscriptionId: 'sub', sequence: 1, occurredAt: 1, type: 'tool_execution_start',
+      data: { toolId: 'c1', toolName: 'dingtalk_execute', input: { args: ['contact', 'user', 'search', '--query', '高龙飞', '--format', 'json'] } } },
+    { taskId: 'task', runId: 'node-run', subscriptionId: 'sub', sequence: 2, occurredAt: 2, type: 'message_end',
+      data: { message: { role: 'toolResult', toolName: 'dingtalk_execute', toolCallId: 'c1', isError: false,
+        details: { serverName: 'dingtalk', toolName: 'dingtalk_execute', isError: false },
+        content: [{ type: 'text', text: JSON.stringify({ success: true, result: [{ name: '高龙飞', openDingTalkId: 'open-id-1', userId: '321468571739399741' }] }) }] } } },
+    { taskId: 'task', runId: 'node-run', subscriptionId: 'sub', sequence: 3, occurredAt: 3, type: 'tool_execution_start',
+      data: { toolId: 'c2', toolName: 'dingtalk_execute', input: { args: ['chat', 'message', 'send', '--user', '321468571739399741', '--msg-type', 'file', '--file', absPath, '--content', '请查收', '--format', 'json'] } } },
+    { taskId: 'task', runId: 'node-run', subscriptionId: 'sub', sequence: 4, occurredAt: 4, type: 'message_end',
+      data: { message: { role: 'toolResult', toolName: 'dingtalk_execute', toolCallId: 'c2', isError: false,
+        details: { serverName: 'dingtalk', toolName: 'dingtalk_execute', isError: false, scheduledAttachmentSha256: docxSha },
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, outcome: 'pending', data: { success: true, result: { openTaskId: 'task-open-1' } } }) }] } } },
+    { taskId: 'task', runId: 'node-run', subscriptionId: 'sub', sequence: 5, occurredAt: 5, type: 'tool_execution_start',
+      data: { toolId: 'c3', toolName: 'dingtalk_execute', input: { args: ['chat', 'message', 'query-send-status', '--open-task-id', 'task-open-1', '--format', 'json'] } } },
+    { taskId: 'task', runId: 'node-run', subscriptionId: 'sub', sequence: 6, occurredAt: 6, type: 'message_end',
+      data: { message: { role: 'toolResult', toolName: 'dingtalk_execute', toolCallId: 'c3', isError: false,
+        details: { serverName: 'dingtalk', toolName: 'dingtalk_execute', isError: false },
+        content: [{ type: 'text', text: JSON.stringify({ success: true, openTaskId: 'task-open-1', readyForMessageActions: true, result: { sendStatus: 'SUCCESS', openConversationId: 'cid-1', openMessageId: 'mid-1' } }) }] } } },
+  ]
+  const evidence = scheduledAttachmentEvidence(events.flatMap(event => selectScheduledDeliveryEvent(event) ?? []), 'task')
+  assert.equal(evidence.length, 1)
+  assert.equal(evidence[0]?.action, 'chat message send')
+  assert.equal(evidence[0]?.target, '高龙飞')
+  assert.equal(evidence[0]?.recipientId, '321468571739399741')
+  assert.equal(evidence[0]?.sha256, docxSha)
+
+  const schedule: ScheduledOccurrence = {
+    ...run,
+    plan: {
+      status: 'ready', objective: '总结并发送', instruction: '发送文档', expectedOutput: '已发送',
+      deliverables: [{ id: 'summary', name: '数据库表总结', format: 'docx', path: '数据库表总结.docx', contentOutline: [], acceptanceCriteria: [] }],
+      completionRequirements: [
+        { kind: 'file', id: 'summary-file', deliverableId: 'summary' },
+        { kind: 'action', id: 'send-summary', tool: 'dingtalk_execute', action: 'chat message send', target: '高龙飞', attachment: { deliverableId: 'summary' } },
+      ],
+    },
+    operations: [{ key: 'a'.repeat(64), tool: 'dingtalk_execute', dingTalkAction: 'chat message send', target: '321468571739399741', status: 'succeeded' }],
+  }
+  assert.equal(scheduledCompletionIssue(schedule, docxExecution, evidence), undefined)
+  // Without target/attachment receipt, an already succeeded send becomes uncertain (prevents blind replay) instead of plain missing.
+  const unverified = scheduledCompletionIssue(schedule, docxExecution, [])
+  assert.equal(unverified?.code, 'SCHEDULED_OUTCOME_UNVERIFIED')
+  assert.equal(unverified?.outcomeUncertain, true)
+})

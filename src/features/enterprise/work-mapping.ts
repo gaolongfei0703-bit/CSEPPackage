@@ -287,6 +287,7 @@ export function buildWorkItem({ task, employees, messages, streamingText, stream
     isActive: task.activeRunId !== null && (task.status === 'running' || task.status === 'waiting_approval' || task.status === 'pending'),
     activeRunId: task.activeRunId,
     executionHealth: task.executionHealth,
+    ...(task.outcomeSummary ? { outcomeSummary: task.outcomeSummary } : {}),
     queuedAt: task.queuedAt ?? null,
     currentRunStartedAt: task.currentRunStartedAt ?? null,
     lastRunId: task.lastRunId ?? null,

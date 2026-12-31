@@ -16,7 +16,7 @@ import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../src/shared/python-to
 import { isScheduledCustomMcpTool, mcpToolName, scheduledMcpServerName } from '../common/mcp-tool-name'
 import { scheduledQueryArgsKey } from './scheduled-query-args'
 
-export const scheduledCompletionPlanningRule = `顶层 completionRequirements 用于声明业务查询和外部操作的执行条件。纯本地任务（含脚本运行、文字和文件处理）省略此字段，不要制造文件或虚构外部操作。每项 id 唯一。查询项结构为 {kind:"query",id,tool,action?,args?}，tool 填实际注册的工具名（例如 dingtalk_execute），命令工具 action 填准确子命令（例如 report +inbox-list、aitable record query），不得填写连接器 ID 或自然语言动作。同一工具和子命令查询多个对象时，必须分别填写完整且不同的实际 args 数组，在执行指令中要求按该参数调用；不要硬编码未来运行日期。操作项结构为 {kind:"action",id,tool,action,target,attachment?,when?}，每个接收目标单独一项，使用真实工具、子命令和明确目标。发送本次文件时 attachment={nodeId?,deliverableId} 必须引用已有交付物。条件操作必须填写 when={queryId,path,operator,value}，queryId 引用查询项，path 为实际查询 JSON 中字段的路径数组（数组下标用字符串），operator 只能为 eq/ne/lt/lte/gt/gte，value 为标量；例如库存低于 100 则发送，填写 path:["stock"],operator:"lt",value:100。宿主在提交前依据真实查询数据核对条件、工具、动作和目标。用户要求可核对的统计值且返回 JSON 结构已知时，可为对应查询项填写 metrics，元素为 {id,name,unit?,definition,path}，path 指向实际返回的数值字段，definition 说明计算口径。只填写已知字段，不能用分页长度替代总计。不能凭空创造 hasValidLog、有效日志等业务字段。不能精确描述条件或目标时保留失败说明，不将未知条件改成无条件操作。此字段不授予工具或发送权限。按实际执行情况汇报，不能虚构查询或发送结果。`
+export const scheduledCompletionPlanningRule = `顶层 completionRequirements 用于明确声明本轮必须核验的必做项（返回文字、交付文件、业务查询、外部发送或写入）。纯本地任务若无额外外部步骤可省略，或显式列出 {kind:"text",id,description?} 与 {kind:"file",id,nodeId?,deliverableId}，不要虚构外部操作。每项 id 唯一。文件项 {kind:"file",id,nodeId?,deliverableId} 必须引用计划中已声明的交付物。查询项结构为 {kind:"query",id,tool,action?,args?}，tool 填实际注册的工具名（例如 dingtalk_execute），命令工具 action 填准确子命令（例如 report +inbox-list、aitable record query），不得填写连接器 ID 或自然语言动作。同一工具和子命令查询多个对象时，必须分别填写完整且不同的实际 args 数组，在执行指令中要求按该参数调用；不要硬编码未来运行日期。操作项结构为 {kind:"action",id,tool,action,target,attachment?,when?}，每个接收目标单独一项，使用真实工具、子命令和明确目标。发送本次文件时 attachment={nodeId?,deliverableId} 必须引用已有交付物。条件操作必须填写 when={queryId,path,operator,value}，queryId 引用查询项，path 为实际查询 JSON 中字段的路径数组（数组下标用字符串），operator 只能为 eq/ne/lt/lte/gt/gte，value 为标量；例如库存低于 100 则发送，填写 path:["stock"],operator:"lt",value:100。宿主在提交前依据真实查询数据核对条件、工具、动作和目标。用户要求可核对的统计值且返回 JSON 结构已知时，可为对应查询项填写 metrics，元素为 {id,name,unit?,definition,path}，path 指向实际返回的数值字段，definition 说明计算口径。只填写已知字段，不能用分页长度替代总计。不能凭空创造 hasValidLog、有效日志等业务字段。不能精确描述条件或目标时保留失败说明，不将未知条件改成无条件操作。此字段不授予工具或发送权限。按实际执行情况汇报，不能虚构查询或发送结果。`
 
 export const scheduledReportRecipientPlanningRule = '钉钉群成员按指定自然日实际日志逐一回复时，使用专门的动态收件人契约：查询项 group（action:"chat +chat-members-list"，args 包含准确 --group 群名或 --conversation-id），查询项 reports（action:"report +inbox-list"，relativeDay:-1，args:["report","+inbox-list","--start","$day-start","--end","$day-end","--cursor","0","--size","20"]），操作项 action:"chat message send"，target 填群名作为描述，reportRecipients:{groupQueryId:"group",reportQueryId:"reports"}。以上三项 tool 均为 dingtalk_execute。不填 when。执行时用任务时区的本轮日期计算起止（结束为最后一毫秒），按 args 调用完整群成员和日志列表，使用 contact user search/get 返回的 userId 与 openDingTalkId 映射每个日志发件人，读取组内每条 report entry get 后，仅以 chat message send --open-dingtalk-id --content 逐个实际收件人回复。宿主核验全部映射、实际日志读取、每个收件人发送结果。只有完整查询证明无收件人时可不发送。'
 
@@ -47,7 +47,17 @@ export function scheduledCompletionContractIssue(plan: ScheduledWorkPlan, catalo
   input?: Pick<ScheduleInput, 'localWorkspaceIdentity'>): string | undefined {
   const requirements = plan.completionRequirements ?? []
   const queries = requirements.filter(item => item.kind === 'query')
+  const deliverableNodes = plan.kind === 'arrangement'
+    ? plan.nodes.map(node => ({ id: node.id, deliverables: node.deliverables ?? [] }))
+    : [{ id: 'employee-work', deliverables: plan.deliverables }]
   for (const item of requirements) {
+    if (item.kind === 'text') continue
+    if (item.kind === 'file') {
+      const nodeId = item.nodeId ?? 'employee-work'
+      const matched = deliverableNodes.some(node => node.id === nodeId && node.deliverables.some(file => file.id === item.deliverableId))
+      if (!matched) return '工作计划中的文件交付必做项未关联到已声明的交付物，请重新生成并确认工作计划。'
+      continue
+    }
     const customMcp = isScheduledCustomMcpTool(item.tool)
     if (!customMcp && (item.mcpArguments || item.kind === 'action' && (item.mcpTarget || item.mcpConfirmation))) {
       return 'MCP 参数、目标及回执字段只能用于实际的自定义 MCP 工具。'

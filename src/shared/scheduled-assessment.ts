@@ -15,7 +15,7 @@ export interface ScheduledAttachmentEvidence {
   recipientId?: string
   nodeRunId: string
   path: string
-  size: number
+  size?: number
   sha256?: string
 }
 
@@ -36,6 +36,21 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
   const usedReceipts = new Set<ScheduledAttachmentEvidence>()
   let submitted = false
   for (const item of requirements) {
+    if (item.kind === 'text') {
+      if (execution && !execution.nodes.some(node => node.status === 'completed')) {
+        return scheduledOutcomeMissing('未核实必做文字结果的节点完成记录。')
+      }
+      continue
+    }
+    if (item.kind === 'file') {
+      if (execution) {
+        const nodeId = item.nodeId ?? 'employee-work'
+        const delivered = execution.nodes.find(node => node.nodeId === nodeId && node.status === 'completed')
+          ?.finalFiles.some(entry => entry.id === item.deliverableId)
+        if (!delivered) return scheduledOutcomeMissing('未核实计划要求交付的文件，请检查产出记录。')
+      }
+      continue
+    }
     if (item.kind === 'query') {
       if (!run.queryEvidence?.some(entry => entry.id === item.id)) return scheduledOutcomeMissing('未核实必要查询成功，请检查查询记录。')
       continue
@@ -70,24 +85,51 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
       continue
     }
     const attachment = item.attachment
+    const isDingTalkSend = item.tool === 'dingtalk_execute' && (item.action === 'chat +messages-send' || item.action === 'chat message send')
     // A DingTalk ID can be resolved to a name only by the confirmed send timeline.
-    const timeline = attachment && item.tool === 'dingtalk_execute' && item.action === 'chat +messages-send'
+    const timeline = isDingTalkSend && (Boolean(attachment) || !item.reportRecipients)
     const file = attachment && execution?.nodes.find(node => node.nodeId === (attachment.nodeId ?? 'employee-work'))?.finalFiles.find(entry => entry.id === attachment.deliverableId)
-    const receipt = timeline && file?.sha256 && evidence.find(entry => !usedReceipts.has(entry) && entry.tool === item.tool &&
-      entry.action === item.action && entry.target === item.target && entry.sha256 === file.sha256 && matchesAttachment(entry, file))
+    const receipt = timeline && (!attachment || file?.sha256) && evidence.find(entry => !usedReceipts.has(entry) && entry.tool === item.tool &&
+      entry.action === item.action && entry.target === item.target &&
+      (!attachment || (entry.sha256 === file!.sha256 && matchesAttachment(entry, file!))))
+    const timelineSatisfied = Boolean(timeline && (attachment ? (!execution || receipt) : receipt))
     const candidates = successes.filter(operation => !used.has(operation.key) && operation.tool === item.tool &&
       (operation.delivery?.action ?? operation.dingTalkAction) === item.action &&
       (operation.target === undefined || operation.target === item.target ||
-        (timeline && !operation.delivery && (!execution || receipt && operation.target === receipt.recipientId))) &&
+        (timeline && !operation.delivery && (attachment && !execution ? true : Boolean(receipt && operation.target === receipt.recipientId)))) &&
       (operation.delivery === undefined || operation.delivery.target === item.target))
     const direct = candidates.find(operation => (operation.delivery?.target ?? operation.target) === item.target &&
       (!attachment || !execution || (file?.sha256 && operation.delivery?.attachmentSha256 === file.sha256)))
-    const match = direct ?? (timeline && (!execution || receipt) ? candidates.find(operation => !operation.delivery) : undefined)
-    if (!match) return scheduledOutcomeMissing('未核实所有必要操作、接收目标或附件，请检查执行记录。')
+    const match = direct ?? (timelineSatisfied ? candidates.find(operation => !operation.delivery) : undefined)
+    if (!match) {
+      const staleAttachmentSent = Boolean(attachment && file?.sha256 && evidence.some(entry =>
+        entry.tool === item.tool && entry.action === item.action && entry.target === item.target
+        && Boolean(entry.sha256) && entry.sha256 !== file.sha256))
+      if (staleAttachmentSent) {
+        return {
+          code: 'SCHEDULED_OUTCOME_UNVERIFIED',
+          action: 'fail',
+          outcomeUncertain: true,
+          message: '已向目标发送过旧版附件，但文件在发送后被修改或重新生成，已发送内容与最终交付文件不一致，请先核实再决定是否补发新版。',
+        }
+      }
+      const hasUnmatchedSuccess = successes.some(operation => !used.has(operation.key) && operation.tool === item.tool &&
+        (operation.delivery?.action ?? operation.dingTalkAction) === item.action && !operation.delivery)
+      if (hasUnmatchedSuccess) {
+        return {
+          code: 'SCHEDULED_OUTCOME_UNVERIFIED',
+          action: 'fail',
+          outcomeUncertain: true,
+          message: '已有外部操作执行记录，但未能核实接收目标或附件回执，请先核实实际结果，避免重复发送。',
+        }
+      }
+      return scheduledOutcomeMissing('未核实所有必要操作、接收目标或附件，请检查执行记录。')
+    }
     used.add(match.key)
     if (receipt) usedReceipts.add(receipt)
     submitted ||= !receipt && match.delivery?.confirmation === 'submitted'
   }
+  const hasExternalRequirements = requirements.some(item => item.kind === 'query' || item.kind === 'action')
   if (noFiles && !requirements.length && !run.wechatIntent) {
     const actions = run.plan.assessmentItems?.filter(item => item.kind === 'external') ?? []
     const textOnly = run.plan.kind === 'arrangement' && !!run.plan.source && run.plan.nodes.length > 0 &&
@@ -108,7 +150,7 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
       used.add(match.key)
     }
   }
-  if (!requirements.length) submitted = successes.some(operation => operation.delivery?.confirmation === 'submitted')
+  if (!hasExternalRequirements) submitted = successes.some(operation => operation.delivery?.confirmation === 'submitted')
   if (submitted) return { code: scheduledOperationSubmittedCode, action: 'warn', message: '平台已受理请求，尚未确认最终结果，请核实后再决定是否重试。' }
 }
 
@@ -142,8 +184,16 @@ function plannedDeliveryNodes(plan: ScheduledOccurrence['plan']) {
 }
 
 function matchesAttachment(receipt: ScheduledAttachmentEvidence, file: ArrangementFinalFileSnapshot): boolean {
-  return receipt.nodeRunId === file.nodeRunId && receipt.path === file.path.replaceAll('\\', '/').replace(/^\.\//, '') &&
-    receipt.size === file.size && (!receipt.sha256 || receipt.sha256 === file.sha256)
+  if (receipt.nodeRunId !== file.nodeRunId) return false
+  const expectedPath = file.path.replaceAll('\\', '/').replace(/^\.\//, '')
+  const absolutePath = receipt.path.startsWith('/') || /^[a-zA-Z]:\//.test(receipt.path)
+  const pathMatched = receipt.path === expectedPath
+    || (absolutePath && receipt.size === undefined && Boolean(receipt.sha256) && receipt.sha256 === file.sha256 && receipt.path.endsWith(`/${expectedPath}`))
+  if (!pathMatched) return false
+  if (receipt.size !== undefined) {
+    return receipt.size === file.size && (!receipt.sha256 || receipt.sha256 === file.sha256)
+  }
+  return Boolean(receipt.sha256) && receipt.sha256 === file.sha256
 }
 
 function requiredFileReference(source: string): { path: string; digest?: string; recordCount?: number } | undefined {

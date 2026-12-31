@@ -59,6 +59,7 @@ const submissionSchema = z.object({
     artifactId: arrangementMediaArtifactIdSchema,
   }).strict()).max(32).optional(),
   externalWorkBlocked: z.literal(true).optional(),
+  unverifiedItems: z.array(z.string().trim().min(1).max(256)).max(16).optional(),
 }).strict()
 export type DeliverySubmission = z.infer<typeof submissionSchema>
 export type DeliverySubmissionResult = { ok: true; submission: DeliverySubmission } | { ok: false; issues: DeliveryIssue[]; externalWorkBlocked?: true }
@@ -248,22 +249,45 @@ export class DeliveryExecutionError extends Error {
   constructor(message: string) { super(message); this.name = 'DeliveryExecutionError' }
 }
 
-export function buildDeliveryCorrection(issues: readonly DeliveryIssue[], node: ArrangementNode, scheduled = false): string {
-  const correction = buildDeliveryCorrectionText(issues, node, scheduled)
+export interface SentAttachmentContext {
+  deliverableId: string
+  path: string
+}
+
+export function buildDeliveryCorrection(issues: readonly DeliveryIssue[], node: ArrangementNode, scheduled = false,
+  sentAttachments?: readonly SentAttachmentContext[]): string {
+  const correction = buildDeliveryCorrectionText(issues, node, scheduled, sentAttachments)
   return scheduled ? correction + '\n\n定时任务的普通文件：计划中的文件名仅供参考。保持交付物 ID、目录和文件格式，path 填实际保存的相对路径，不要为匹配示例而重命名。宿主保存的图片和视频仍使用计划交付路径。' : correction
 }
 
-function buildDeliveryCorrectionText(issues: readonly DeliveryIssue[], node: ArrangementNode, scheduled: boolean): string {
+function affectedSentAttachments(issues: readonly DeliveryIssue[], sentAttachments?: readonly SentAttachmentContext[]): SentAttachmentContext[] {
+  if (!sentAttachments?.length) return []
+  return sentAttachments.filter(sent => issues.some(issue =>
+    (issue.deliverableId && issue.deliverableId === sent.deliverableId)
+    || (issue.path && deliveryPathKey(issue.path) === deliveryPathKey(sent.path)),
+  ))
+}
+
+function buildDeliveryCorrectionText(issues: readonly DeliveryIssue[], node: ArrangementNode, scheduled: boolean,
+  sentAttachments?: readonly SentAttachmentContext[]): string {
   const replyIssue = issues.find(issue => issue.submissionStage !== undefined ||
     ['INVALID_SUBMISSION', 'WRONG_NODE', 'DELIVERY_MANIFEST_MISMATCH', 'MISSING_DELIVERY'].includes(issue.code))
   if (replyIssue) return buildSubmissionCorrection(issues, node, replyIssue, scheduled)
   const mediaMapping = issues.some(issue => ['DUPLICATE_MEDIA_DELIVERY', 'MEDIA_DELIVERY_MANIFEST_MISMATCH', 'MISSING_MEDIA_DELIVERY'].includes(issue.code))
   if (mediaMapping || issues.some(issue => !['MISSING_DELIVERY_CONTRACT', 'OUTPUT_TRUNCATED', 'NODE_NOT_SETTLED'].includes(issue.code))) {
+    const staleSent = scheduled && !mediaMapping ? affectedSentAttachments(issues, sentAttachments) : []
     return [
       mediaMapping
         ? '当前最终回复的媒体资产映射未通过校验；映射错误不代表图片或视频生成失败。只修正 mediaDeliverables，保留原任务、已下载媒体和其他有效成果。'
-        : '当前交付记录或实际文件未通过校验，当前节点尚未完成。仅修复下面列出的本节点普通文件，保留其他有效成果。',
+        : staleSent.length
+          ? '当前交付记录或实际文件未通过校验，当前节点尚未完成。请先修复下面列出的本节点普通文件；以下文件此前已对外发送旧版本，修复保存后必须重新发送新版文件并核实发送状态，其他未受影响的有效成果请保留。'
+          : '当前交付记录或实际文件未通过校验，当前节点尚未完成。仅修复下面列出的本节点普通文件，保留其他有效成果。',
       '【实际检查结果】' + '\n' + issues.map(issue => JSON.stringify({ code: issue.code, deliverableId: issue.deliverableId, path: issue.path, reason: issue.message })).join('\n'),
+      ...(staleSent.length ? [
+        '【需同步重发的外部附件】\n'
+        + JSON.stringify(staleSent, null, 2)
+        + '\n定时任务验收要求外部发送回执中的附件指纹与最终验收文件一致。上述文件修复后内容会变化，不可继续保留修复前的旧版发送记录，请先保存修复后的文件，再重新发送给计划收件人并核实发送成功，最后重新提交完整 JSON。',
+      ] : []),
       '媒体必须引用当前节点同类型且 status=saved 的真实资产。补齐遗漏映射、删除重复或计划外映射、纠正错误 artifactId；不要猜测或任意选择多个候选。主进程负责原媒体下载和复制，不要重新生成图片或视频，不自行覆盖媒体交付路径。',
       '普通文件缺失或为空时实际生成并保存；格式损坏时修复真实内容，不要仅更改扩展名；文件仍在变化时先完成写入。不得修改前置节点文件、内部交付快照或交付计划。快照和原媒体由客户端恢复，不能用变化后的内容冒充原版本。',
       '【规定的完整交付清单】' + '\n' + JSON.stringify(node.deliverables ?? [], null, 2),

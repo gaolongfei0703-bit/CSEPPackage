@@ -7,7 +7,8 @@ import { scheduledQueryArgs } from '../domain/scheduled-query-args'
 import { scheduledCompletionIssue, scheduledOutcomeMissing } from '../../src/shared/scheduled-assessment'
 import { isScheduledLocalCompletionTool, scheduledCompletionContractIssue } from '../domain/scheduled-task'
 import { isScheduledCustomMcpTool } from '../common/mcp-tool-name'
-import { missingScheduledConnectors } from '../domain/scheduled-connector-intent'
+import { missingScheduledConnectors, scheduledConnectorDependencies } from '../domain/scheduled-connector-intent'
+import { SCHEDULED_EXTERNAL_UNVERIFIED_CODE, SCHEDULED_OUTCOME_UNVERIFIED_CODE } from '../../src/shared/work-outcome'
 import { ScheduledConnectorError } from '../domain/connectors'
 import { ScheduledFailureEvidence, scheduledExternalWorkTool } from '../domain/scheduled-failure-evidence'
 import type { TaskManager } from '../runtime/task-manager'
@@ -32,6 +33,17 @@ import { readScheduledContentEvidence } from './scheduled-content-evidence'
 
 const log = logger.child('scheduled-runner')
 const outputUncertain: ScheduledIssue = { code: 'SCHEDULED_OUTPUT_UNCERTAIN', action: 'fail', outcomeUncertain: true, message: '文件交付结果无法确认，本次未自动重试。' }
+const externalUnverifiedWarning: ScheduledIssue = {
+  code: SCHEDULED_EXTERNAL_UNVERIFIED_CODE,
+  action: 'warn',
+  message: '已完成计划内的本地成果；模型提示存在未核实的外部项，未影响本次交付，请按需核对。',
+}
+const externalOutcomeUnverified: ScheduledIssue = {
+  code: SCHEDULED_OUTCOME_UNVERIFIED_CODE,
+  action: 'fail',
+  outcomeUncertain: true,
+  message: '已有外部操作执行记录，但缺少目标或回执核验，请先核实实际结果，避免重复发送或写入。',
+}
 const runLogFields = (run: ScheduledOccurrence) => ({
   scheduledTaskId: run.definitionId, occurrenceId: run.id, taskId: run.taskId,
   attemptId: run.attempts.at(-1)?.id ?? null,
@@ -170,7 +182,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
       ? '\n【日志回复】查阅群成员和本轮日志列表，使用真实通讯录 ID 映射全部日志作者，逐条读取组内日志内容，再按已核实的 openDingTalkId 单独回复有内容的成员。发送返回 openTaskId 后调用 chat message query-send-status --open-task-id 核实 SUCCESS，未确认时只查状态，不重复发送。'
       : ''
     const context = `\n【本次执行上下文】\n原计划时间（UTC）：${new Date(run.scheduledAt).toISOString()}\n时区：${run.input.timezone}\n原计划当地时间：${localTime.format(run.scheduledAt)}\n本次启动基准（UTC）：${new Date(startedAt).toISOString()}\n${dateRule}用户明确指定的固定数据日期或实际启动时间口径不变。${dataContext}${externalContext}缺少必要输入时明确报告，不编造，不重复已完成操作。${publicationContext}`
-    const mcpRequirements = run.plan.completionRequirements?.filter(item => isScheduledCustomMcpTool(item.tool)) ?? []
+    const mcpRequirements = run.plan.completionRequirements?.filter(item => 'tool' in item && isScheduledCustomMcpTool(item.tool)) ?? []
     const mcpContext = mcpRequirements.length ? '\n【本次自定义 MCP 工作】使用实际目录中的工具，按以下参数和目标执行。' +
       '目录尚未注册工具时先使用对应连接器的 discover，再用其 call。动态目标取本轮查询的指定字段。\n' +
       JSON.stringify(mcpRequirements) : ''
@@ -303,14 +315,19 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
     if (task.status === 'completed') {
       const fresh = (await this.options.storage.read(scope)).occurrences.find(item => item.id === run.id && item.revision === run.revision) ?? run
       this.guard(scope)
-      const requirements = fresh.plan.completionRequirements?.filter(item => !isScheduledLocalCompletionTool(item.tool))
-      const attachments = requirements?.filter(item => item.kind === 'action' && item.attachment) ?? []
-      const checkpoint = attachments.length ? await this.options.checkpoints.get(scope, task.id) : undefined
+      const requirements = fresh.plan.completionRequirements?.filter(item => !('tool' in item) || !isScheduledLocalCompletionTool(item.tool))
+      const hasFileRequirements = requirements?.some(item => item.kind === 'file' || item.kind === 'text') ?? false
+      const attachments = requirements?.filter((item): item is Extract<typeof item, { kind: 'action' }> => item.kind === 'action' && Boolean(item.attachment)) ?? []
+      const needsExecutionSnapshot = attachments.length > 0 || hasFileRequirements
+      const checkpoint = needsExecutionSnapshot ? await this.options.checkpoints.get(scope, task.id) : undefined
       this.guard(scope)
-      const execution = attachments.length ? { nodes: checkpoint?.planHash === `${run.id}:${run.revision}`
+      const execution = needsExecutionSnapshot ? { nodes: checkpoint?.planHash === `${run.id}:${run.revision}`
         ? checkpoint.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, finalFiles: node.delivery?.finalFiles ?? [] })) : [] } : undefined
       const timelineEvidence = []
-      if (attachments.some(item => item.tool === 'dingtalk_execute' && item.action === 'chat +messages-send')) {
+      const needsDingTalkTimeline = requirements?.some(item => item.kind === 'action'
+        && item.tool === 'dingtalk_execute'
+        && (item.action === 'chat +messages-send' || item.action === 'chat message send')) ?? false
+      if (needsDingTalkTimeline) {
         for (const nodeRun of await this.options.runs.list(scope, task.id)) {
           this.guard(scope)
           const events = await this.options.runs.events.getTimeline(scope, task.id, nodeRun.id)
@@ -328,15 +345,44 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
         execution, timelineEvidence) : undefined
       if (completion?.action === 'fail') {
         const operation = scheduledOperationIssue(fresh)
-        return operation?.outcomeUncertain ? { state: 'interrupted', error: operation } : { state: 'failed', error: completion }
-      }
-      if (!requirements?.length && fresh.operations?.some(item => item.tool === scheduledExternalWorkTool && item.status === 'not-executed')) {
-        const operation = scheduledOperationIssue(fresh)
         if (operation?.outcomeUncertain) return { state: 'interrupted', error: operation }
-        return { state: 'failed', error: scheduledOutcomeMissing('本次执行未完成必要的查询或外部操作，请查看执行记录。') }
+        if (completion.outcomeUncertain) return { state: 'interrupted', error: completion }
+        return { state: 'failed', error: completion }
       }
+      const hasExplicitExternalRequirements = Boolean(requirements?.some(item => item.kind === 'query' || item.kind === 'action'))
+      let externalWarning: ScheduledIssue | undefined
+      if (!hasExplicitExternalRequirements && fresh.operations?.some(item => item.tool === scheduledExternalWorkTool && item.status === 'not-executed')) {
+        const realOperations = (fresh.operations ?? []).filter(item =>
+          item.tool !== scheduledExternalWorkTool && item.tool !== scheduledFilePublicationTool && item.impact !== 'auxiliary')
+        const realIssue = scheduledOperationIssue({ ...fresh, operations: realOperations })
+        if (realIssue?.outcomeUncertain) return { state: 'interrupted', error: realIssue }
+        if (realIssue) return { state: 'failed', error: realIssue }
+
+        const planTexts = fresh.plan.kind === 'arrangement'
+          ? fresh.plan.nodes.flatMap(node => [node.instruction, node.expectedOutput])
+          : [fresh.plan.objective, fresh.plan.instruction, fresh.plan.expectedOutput]
+        const requestsExternalMcp = planTexts.some(text => /\bmcp__u[a-f0-9]{18}__|\bcustom[_ -]?mcp\b|自定义\s*MCP/iu.test(text))
+          || /\bmcp__u[a-f0-9]{18}__|\bMCP\b/iu.test(fresh.input.goal)
+        const externalExpected = Boolean(
+          fresh.wechatIntent
+          || fresh.plan.requiredConnectors?.length
+          || fresh.plan.assessmentItems?.some(item => item.kind === 'external')
+          || realOperations.length > 0
+          || scheduledConnectorDependencies(fresh.input.goal, fresh.plan).length > 0
+          || scheduledWebsiteSources(fresh.input).length > 0
+          || requestsExternalMcp,
+        )
+        if (!externalExpected) {
+          externalWarning = externalUnverifiedWarning
+        } else if (realOperations.some(item => item.status === 'succeeded')) {
+          return { state: 'interrupted', error: externalOutcomeUnverified }
+        } else {
+          return { state: 'failed', error: scheduledOutcomeMissing('本次执行未完成必要的查询或外部操作，请查看执行记录。') }
+        }
+      }
+      const completionWarning = completion?.action === 'warn' ? completion : externalWarning
       const expectedNodes = run.plan.kind === 'arrangement' ? run.plan.nodes : [{ id: 'employee-work', deliverables: run.plan.deliverables }]
-      if (!expectedNodes.some(node => node.deliverables?.length)) return { state: 'completed', ...(completion ? { error: completion } : {}) }
+      if (!expectedNodes.some(node => node.deliverables?.length)) return { state: 'completed', ...(completionWarning ? { error: completionWarning } : {}) }
       let publication: Awaited<ReturnType<ScheduledTaskRunner['publicationTarget']>>
       try { publication = await this.publicationTarget(run) }
       catch (error) { return { state: 'failed', error: classifyScheduledError(error) } }
@@ -400,7 +446,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
           return { state: 'failed', error: scheduledOutputNotDelivered }
         }
       }
-      return { state: 'completed', ...(completion ? { error: completion } : {}) }
+      return { state: 'completed', ...(completionWarning ? { error: completionWarning } : {}) }
     }
     // Preserve failure diagnostics and interruption handling without regrading finished work.
     const fresh = (await this.options.storage.read(scope)).occurrences.find(item => item.id === run.id && item.revision === run.revision) ?? run

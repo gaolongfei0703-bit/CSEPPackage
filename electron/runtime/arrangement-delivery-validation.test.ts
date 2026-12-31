@@ -339,3 +339,18 @@ test('unified failure presentation preserves current UI text and terminal classi
     message: '工作已停止', terminal: false,
   })
 })
+
+test('scheduled delivery correction warns to resend attachments whose file failed validation', async () => {
+  const f = await fixture()
+  f.options.scheduled = true
+  const sent = [{ deliverableId: 'report', path: 'deliverables/report.txt' }]
+  const validation = new ArrangementDeliveryValidation({ ...f.options, getSentAttachments: () => sent })
+  await writeFile(join(f.root, 'deliverables/report.txt'), '')
+  const result = await validation.settle({ text: JSON.stringify(f.submission), stopReason: 'stop' })
+  assert.equal(result.status, 'correction')
+  if (result.status === 'correction') {
+    assert.match(result.continueWith, /【需同步重发的外部附件】/)
+    assert.match(result.continueWith, /deliverables\/report\.txt/)
+    assert.match(result.continueWith, /重新发送新版文件/)
+  }
+})

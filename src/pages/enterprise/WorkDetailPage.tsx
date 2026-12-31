@@ -34,6 +34,7 @@ import { ScheduledFollowupSource } from '../../components/enterprise/scheduled/S
 import { ScheduledRunTimepoints } from '../../components/enterprise/scheduled/ScheduledRunTimepoints';
 import { ScheduledTaskConfiguration } from '../../components/enterprise/scheduled/ScheduledTaskConfiguration';
 import { scheduledFollowupConversation, scheduledFollowupFilePermission, scheduledHistoryRoute, scheduledNotice, scheduledResultFiles, scheduledRunPresentation, scheduledTaskRuns, scheduleTime, TERMINAL_RUNS } from '../../features/enterprise/scheduled-task-model';
+import { resolveWorkOutcome, type WorkOutcomeSummary } from '../../shared/work-outcome';
 import type { ScheduledOccurrence } from '../../shared/scheduled-tasks';
 import { canDiscussScheduledRun } from '../../shared/scheduled-task-state';
 import type { EnterpriseWorkspace } from '../../features/enterprise/useEnterpriseWorkspace';
@@ -177,6 +178,18 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
     : work.status;
   const scheduledIssue = (scheduledRun && scheduledNotice(scheduledRun)) || (!finished && origin && work.status === 'failed' ? work.stopReason || work.nextUserAction || '执行失败' : undefined);
   const scheduledWarning = finished && !!scheduledIssue;
+  const workOutcome = resolveWorkOutcome({
+    kind: work.kind,
+    status: headingStatus,
+    isActive: work.isActive,
+    stopReason: work.stopReason,
+    outcomeSummary: work.outcomeSummary,
+    deliverables: work.deliverables,
+    cloudDocuments: work.cloudDocuments,
+    steps: work.steps,
+    arrangementExecution: work.arrangementExecution,
+    scheduledRun,
+  });
   const openScheduledHistory = origin ? () => {
     workspace.navigate(scheduledHistoryRoute(origin));
   } : undefined;
@@ -382,12 +395,16 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
             <div className="ent-transcript-running"><span role="status">{scheduledStatus}</span></div>
             {scheduledActions}
           </div>}
-          {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
+          {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} workOutcome={workOutcome} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
           {!origin && !isConversation && <InlineFileApproval taskId={work.id} />}
           {!origin && work.kind === 'flow' ? <FailedNodeActions work={work} busy={workspace.busy} onRetry={workspace.retryWork} /> : null}
           {scheduledIssue && <section className={`ent-flow-act${scheduledWarning ? '' : ' danger'} ent-failure-notice`} aria-label={scheduledWarning ? '定时执行警告' : '定时执行异常'}>
             <div className="ent-failure-row">
-              <p className="ent-failure-reason" role="status" title={scheduledIssue}>{scheduledIssue}</p>
+              <p className="ent-failure-reason" role="status" title={scheduledIssue}>
+                {workOutcome && workOutcome.state !== 'completed' && workOutcome.state !== 'failed'
+                  ? <><strong className="ent-outcome-badge">{workOutcome.label}</strong>{' · '}{workOutcome.detail && workOutcome.detail !== scheduledIssue ? `${workOutcome.detail}（${scheduledIssue}）` : scheduledIssue}</>
+                  : scheduledIssue}
+              </p>
               {openScheduledHistory && !work.isActive && <IconHint label="查看执行记录" side="top">
                 <button type="button" className="ent-icon-btn ent-failure-retry" aria-label="查看执行记录" onClick={openScheduledHistory}>
                   <History size={15} aria-hidden />
@@ -596,8 +613,8 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
 }
 
 /** 等待确认、失败与终止后的恢复操作始终留在主对话区。 */
-function NeedsYou({ work, workspace, mediaRetryState, conversationSkipped, conversationSwitching = false, onViewResults }: {
-  work: WorkItem; workspace: EnterpriseWorkspace; mediaRetryState: MediaRetryState; conversationSkipped: boolean; conversationSwitching?: boolean; onViewResults: () => void;
+function NeedsYou({ work, workspace, workOutcome, mediaRetryState, conversationSkipped, conversationSwitching = false, onViewResults }: {
+  work: WorkItem; workspace: EnterpriseWorkspace; workOutcome?: WorkOutcomeSummary | null; mediaRetryState: MediaRetryState; conversationSkipped: boolean; conversationSwitching?: boolean; onViewResults: () => void;
 }) {
 
   const execution = work.arrangementExecution;
@@ -625,6 +642,18 @@ function NeedsYou({ work, workspace, mediaRetryState, conversationSkipped, conve
 
   if (conversationSwitching) return null;
 
+  if (workOutcome?.state === 'save-error') {
+    const reason = workOutcome.detail?.trim() || work.stopReason?.trim() || '成果已保留，但最终状态保存异常，请先核对成果再决定是否重试。';
+    return (
+      <div className="ent-flow-act ent-failure-notice" aria-label="成果已生成但状态保存异常">
+        <AlertTriangle size={16} aria-hidden />
+        <p className="ent-failure-reason" role="status" title={reason}><strong>{workOutcome.label}</strong>{' · '}{reason}</p>
+        {workOutcome.hasArtifacts && <button type="button" className="ent-btn sm" onClick={onViewResults}>查看产出结果</button>}
+        {work.status === 'failed' && mediaRetryState === 'clear' && <button type="button" className="ent-btn sm" disabled={workspace.busy} onClick={() => void workspace.retryWork(work.id)}>核对后重试</button>}
+      </div>
+    );
+  }
+
   if ((work.status === 'failed' || work.status === 'paused') && mediaRetryState !== 'clear') {
     const checking = mediaRetryState === 'checking';
     return <div className="ent-flow-act danger" aria-label={work.status === 'failed' ? '任务失败' : '任务已终止'}>
@@ -636,8 +665,30 @@ function NeedsYou({ work, workspace, mediaRetryState, conversationSkipped, conve
 
   if (conversationSkipped) return null;
 
+  if (work.status === 'failed' && workOutcome?.state === 'needs-verification') {
+    const reason = workOutcome.detail?.trim() || work.stopReason?.trim() || '外部操作结果待核实，请先核实后再决定是否重试。';
+    return (
+      <div className="ent-flow-act ent-failure-notice" aria-label="外部结果待核实">
+        <AlertTriangle size={16} aria-hidden />
+        <p className="ent-failure-reason" role="status" title={reason}><strong>{workOutcome.label}</strong>{' · '}{reason}</p>
+        {workOutcome.hasArtifacts && <button type="button" className="ent-btn sm" onClick={onViewResults}>查看产出结果</button>}
+        <button type="button" className="ent-btn sm" disabled={workspace.busy} onClick={() => void workspace.retryWork(work.id)}>核实后重试</button>
+      </div>
+    );
+  }
+
   if (work.status === 'failed') {
     if (work.kind === 'flow' && execution?.nodes.some(node => node.status === 'failed')) return null;
+    if (workOutcome?.state === 'partial') {
+      const reason = workOutcome.detail?.trim() || work.stopReason?.trim() || '部分成果已生成，后续步骤未完成。';
+      return (
+        <div className="ent-flow-act danger ent-failure-notice" aria-label="部分完成">
+          <FailureRetryRow reason={`${workOutcome.label} · ${reason}`}
+            busy={workspace.busy} onRetry={() => void workspace.retryWork(work.id)} />
+          {workOutcome.hasArtifacts && <button type="button" className="ent-btn sm" onClick={onViewResults}>查看产出结果</button>}
+        </div>
+      );
+    }
     return (
       <div className="ent-flow-act danger ent-failure-notice" aria-label="任务失败">
         <FailureRetryRow reason={work.stopReason?.trim() || work.nextUserAction?.trim() || '任务执行失败'}
