@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { unzipSync } from 'fflate'
 import { createConnectorBundle } from './connector-assets.mjs'
 import { connectorArtifactPlan } from './verify-connector-assets.mjs'
-import { createCadgenBundle } from './cadgen-assets.mjs'
+import { cadgenWheelPlatforms, createCadgenBundle } from './cadgen-assets.mjs'
 import { open as openZip } from 'yauzl'
 
 test('connector bundles preserve licenses, publish all targets and detect corruption', async t => {
@@ -52,6 +52,21 @@ test('packaging excludes CLI payloads and the trusted manifest is produced befor
   const hook = await readFile(new URL('./speech-after-pack.cjs', import.meta.url), 'utf8')
   assert.match(hook, /afterConnectorPack/)
   assert.doesNotMatch(hook, /afterDingTalkPack|afterFeishuPack|afterWecomPack/)
+})
+
+test('CAD wheels include the OCP Linux floor and lower compatible tags', () => {
+  for (const [arch, cpu] of [['x64', 'x86_64'], ['arm64', 'aarch64']]) {
+    const platforms = cadgenWheelPlatforms('linux', arch)
+    assert.equal(platforms[0], `manylinux_2_31_${cpu}`)
+    assert.ok(platforms.includes(`manylinux_2_28_${cpu}`))
+    assert.ok(platforms.includes(`manylinux_2_17_${cpu}`))
+    assert.ok(platforms.includes(`manylinux2014_${cpu}`))
+    assert.ok(!platforms.includes(`manylinux_2_32_${cpu}`))
+  }
+  assert.deepEqual(cadgenWheelPlatforms('win32', 'x64'), ['win_amd64'])
+  assert.deepEqual(cadgenWheelPlatforms('win32', 'arm64'), ['win_arm64'])
+  assert.deepEqual(cadgenWheelPlatforms('darwin', 'x64'), ['macosx_14_0_x86_64'])
+  assert.deepEqual(cadgenWheelPlatforms('darwin', 'arm64'), ['macosx_14_0_arm64'])
 })
 
 test('CAD bundle includes Python and wheels and signs native wheel entries with an updated RECORD', async t => {

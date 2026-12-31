@@ -130,6 +130,15 @@ export async function createCadgenBundle(directory, destination, platform, arch,
   return { id: 'cad-toolbox', version, platform, arch, binary, archive: name, sha256, bytes: archive.length, files }
 }
 
+export function cadgenWheelPlatforms(platform, arch) {
+  if (platform === 'win32') return [arch === 'x64' ? 'win_amd64' : 'win_arm64']
+  if (platform === 'darwin') return [`macosx_14_0_${arch === 'x64' ? 'x86_64' : 'arm64'}`]
+  const cpu = arch === 'x64' ? 'x86_64' : 'aarch64'
+  // OCP 7.9 needs glibc 2.31. pip requires explicit tags for older compatible Linux wheels.
+  const manylinux = Array.from({ length: 31 - 17 + 1 }, (_, index) => `manylinux_2_${31 - index}_${cpu}`)
+  return [...manylinux, `manylinux2014_${cpu}`]
+}
+
 export async function prepareCadgenBundle(destination, platform = process.platform, arch = process.arch, sign) {
   const stagingParent = join(project, 'node_modules', '.cache', 'csep-cadgen', 'staging')
   await mkdir(stagingParent, { recursive: true })
@@ -146,11 +155,10 @@ export async function prepareCadgenBundle(destination, platform = process.platfo
     await execute(hostUv, ['python', 'install', python, '--no-bin', '--no-registry', '--no-config'], { env, windowsHide: true, timeout: 300000 })
     const wheels = join(runtime, 'wheels')
     await mkdir(wheels)
-    const wheelPlatform = platform === 'win32' ? arch === 'x64' ? 'win_amd64' : 'win_arm64'
-      : platform === 'darwin' ? `macosx_14_0_${arch === 'x64' ? 'x86_64' : 'arm64'}` : `manylinux_2_28_${cpu}`
+    const platformArgs = cadgenWheelPlatforms(platform, arch).flatMap(tag => ['--platform', tag])
     await execute(hostUv, ['tool', 'run', '--no-config', '--managed-python', '--python', pythonVersion,
       '--with', 'pip', 'python', '-m', 'pip', 'download', '--only-binary=:all:', '--python-version', '3.13',
-      '--implementation', 'cp', '--abi', 'cp313', '--platform', wheelPlatform, '--dest', wheels, `cadgen==${version}`],
+      '--implementation', 'cp', '--abi', 'cp313', ...platformArgs, '--dest', wheels, `cadgen==${version}`],
     { env, windowsHide: true, timeout: 600000, maxBuffer: 8 * 1024 * 1024 })
     return await createCadgenBundle(runtime, destination, platform, arch, sign)
   } finally { await rm(staging, { recursive: true, force: true }) }
