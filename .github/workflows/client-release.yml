@@ -1,36 +1,14 @@
 name: SEP Client Release
 
 on:
-  push:
-    tags:
-      - 'v*'
-      - 'client-v*'
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the verified bundle to the client download server
-        required: true
-        default: false
-        type: boolean
-      rebuild:
-        description: Republish the current stable version at new download URLs
-        default: false
-        type: boolean
-      transfer:
-        description: Server download (recommended), or manual SSH upload fallback
-        required: true
-        default: server-pull
-        type: choice
-        options:
-          - server-pull
-          - ssh
 
 permissions:
   contents: read
 
 concurrency:
   group: sep-client-stable-release
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   NODE_VERSION: '22'
@@ -42,9 +20,6 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - name: Validate same-version rebuild options
-        if: inputs.rebuild && (inputs.publish != true || inputs.transfer != 'server-pull')
-        run: exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -71,13 +46,6 @@ jobs:
           key: speech-v1-${{ runner.os }}-${{ hashFiles('resources/speech/sensevoice-int8/manifest.json') }}
       - name: Prepare pinned speech assets
         run: npm run speech:prepare
-      - name: Check release tag
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          expected="v$(node -p "require('./package.json').version")"
-          normalized="${GITHUB_REF_NAME#client-}"
-          test "$normalized" = "$expected"
       - run: npm run typecheck
       - run: npm run test:packaging
       - name: Verify script workbook delivery
@@ -87,38 +55,27 @@ jobs:
           electron/runtime/arrangement-executor.test.ts electron/runtime/scheduled-work-integration.test.ts
       - run: npm run test:updates
 
-  preflight:
-    needs: validate
-    if: github.event_name == 'push' || inputs.publish == true
+  cadgen-check:
+    name: Preflight CAD wheels (linux-x64)
     runs-on: ubuntu-latest
-    environment: sep-download-production
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Check download server SSH access
-        env:
-          SEP_RELEASE_REBUILD: ${{ inputs.rebuild && 'true' || 'false' }}
-          SEP_UPLOAD_HOST: ${{ secrets.SEP_UPLOAD_HOST || '121.37.128.126' }}
-          SEP_UPLOAD_USER: ${{ secrets.SEP_UPLOAD_USER || 'root' }}
-          SEP_UPLOAD_ROOT: ${{ secrets.SEP_UPLOAD_ROOT || '/www/sep/downloads/sep-client/stable' }}
-          SEP_UPLOAD_SSH_KEY_BASE64: ${{ secrets.SEP_UPLOAD_SSH_KEY_BASE64 }}
-          SEP_UPLOAD_KNOWN_HOSTS: ${{ secrets.SEP_UPLOAD_KNOWN_HOSTS }}
-          SEP_UPLOAD_PORT: ${{ secrets.SEP_UPLOAD_PORT || '22' }}
-          SEP_RELEASE_TRANSFER: ${{ inputs.transfer || 'server-pull' }}
-          SEP_RELEASE_WORK_ROOT: ${{ vars.SEP_RELEASE_WORK_ROOT || '/www/sep/.sep-client-releases' }}
-        shell: bash
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          if [ "$SEP_RELEASE_TRANSFER" = ssh ]; then
-            node scripts/upload-download-update.mjs --preflight "$version"
-          else
-            node scripts/server-pull-release.mjs --preflight "$version"
-          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install script dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify Linux CAD dependency resolution
+        run: node scripts/cadgen-assets.mjs
 
   build-mac:
     name: Build macOS (${{ matrix.arch }})
-    needs: [validate, preflight]
-    if: always() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
+    needs: [validate, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['cadgen-check'].result == 'success' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-15-intel' }}
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -144,6 +101,14 @@ jobs:
           restore-keys: |
             electron-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
       - run: npm ci --include=optional
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - name: Build bundled offline privacy NER
+        env:
+          SEP_NER_BUILD_PYTHON: python
+        run: npm run privacy:ner:prepare
       - name: Verify locked macOS speech runtime
         env:
           TARGET_ARCH: ${{ matrix.arch }}
@@ -174,19 +139,18 @@ jobs:
         run: |
           test -x "resources/office/officecli-mac-${{ matrix.arch }}"
           node --test --test-name-pattern="macOS ${{ matrix.arch }} signing preserves Office integrity" scripts/office-assets.test.mjs
+      - name: Cache pinned FFmpeg build (macOS)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: resources/local-media/mac-${{ matrix.arch }}
+          key: local-media-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('resources/local-media/source.json', 'scripts/build-local-media-mac.sh', 'scripts/build-local-media-lame.sh') }}
       - name: Build pinned FFmpeg for macOS
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           FFMPEG_BUILD_JOBS: 3
         run: bash scripts/build-local-media-mac.sh "$TARGET_ARCH"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: ${{ matrix.arch }}
-      - name: Build bundled offline privacy NER
-        env:
-          SEP_NER_BUILD_PYTHON: python
-        run: npm run privacy:ner:prepare
       - run: npm run package:ci:stable:mac -- dmg zip --${{ matrix.arch }}
       - name: Export and read back a PDF from the packaged application
         shell: bash
@@ -285,9 +249,10 @@ jobs:
           retention-days: 14
 
   build-win:
-    needs: [validate, preflight]
-    if: always() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
+    needs: [validate, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['cadgen-check'].result == 'success' }}
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -309,6 +274,12 @@ jobs:
         run: |
           set "PSModulePath="
           npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build bundled offline privacy NER
+        run: npm run privacy:ner:prepare
       - name: Exercise static HTML preview in Electron (Windows)
         run: npm run test:html-preview:electron
       - name: Cache pinned speech assets
@@ -341,7 +312,14 @@ jobs:
             $installed = Install-WindowsFeature Server-Media-Foundation
             if (-not $installed.Success -or $installed.RestartNeeded -eq 'Yes') { throw 'Media Foundation is not available for FFmpeg verification' }
           }
+      - name: Cache pinned FFmpeg build (Windows)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: resources/local-media/win-x64
+          key: local-media-v1-${{ runner.os }}-x64-${{ hashFiles('resources/local-media/source.json', 'scripts/build-local-media-win.sh', 'scripts/build-local-media-lame.sh') }}
       - name: Build pinned FFmpeg for Windows
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
         run: bash scripts/build-local-media-win.sh
       - name: Exercise the Windows FFmpeg binaries before packaging
@@ -350,12 +328,6 @@ jobs:
         run: npx --no-install tsx --test electron/runtime/local-media-runtime.test.ts
       - name: Check bundled Bash corresponding sources
         run: node scripts/bash-runtime-packaging.mjs --check-sources
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: x64
-      - name: Build bundled offline privacy NER
-        run: npm run privacy:ner:prepare
       - run: npm run package:ci:stable:win
       - run: npm run privacy:ner:verify -- dist/local/stable/win-unpacked/resources/privacy-ner
       - name: Verify Windows NER masking and restoration
@@ -404,7 +376,8 @@ jobs:
           retention-days: 14
 
   build-linux:
-    needs: validate
+    needs: [validate, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['cadgen-check'].result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -449,22 +422,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish:
+  package:
     permissions:
       contents: read
       actions: read
-    timeout-minutes: 60
-    env:
-      SEP_RELEASE_REBUILD: ${{ inputs.rebuild && 'true' || 'false' }}
-      SEP_RELEASE_TRANSFER: ${{ inputs.transfer || 'server-pull' }}
-    needs: [validate, preflight, build-mac, build-win]
-    if: >-
-      always() && needs.validate.result == 'success'
-      && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
-      && needs['build-mac'].result == 'success' && needs['build-win'].result == 'success'
+    timeout-minutes: 30
+    needs: [validate, build-mac, build-win]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['build-mac'].result == 'success' && needs['build-win'].result == 'success' }}
     runs-on: ubuntu-latest
-    environment:
-      name: ${{ (github.event_name == 'push' || inputs.publish == true) && 'sep-download-production' || 'sep-download-validation' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -506,8 +471,7 @@ jobs:
         run: node scripts/verify-connector-assets.mjs release-source
       - run: node scripts/verify-update-manifest.mjs release-source --require-all-platforms
       - run: node scripts/prepare-download-update.mjs release-source stable release-prepared
-      - name: Save verified bundle for packaging-only runs
-        if: github.event_name != 'push' && inputs.publish != true
+      - name: Save verified release bundle
         uses: actions/upload-artifact@v4
         with:
           name: sep-client-release-${{ github.run_id }}
@@ -517,43 +481,3 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
-      - name: Prepare verified server download bundle
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'server-pull'
-        run: node scripts/server-pull-release.mjs --prepare release-source release-prepared release-server-pull
-      - name: Save verified server download bundle
-        id: server-pull-artifact
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'server-pull'
-        uses: actions/upload-artifact@v4
-        with:
-          name: sep-client-server-pull-${{ github.run_id }}-${{ github.run_attempt }}
-          path: release-server-pull/
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 3
-      - name: Download and publish from the server
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'server-pull'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SEP_PULL_ARTIFACT_ID: ${{ steps.server-pull-artifact.outputs.artifact-id }}
-          SEP_UPLOAD_HOST: ${{ secrets.SEP_UPLOAD_HOST || '121.37.128.126' }}
-          SEP_UPLOAD_USER: ${{ secrets.SEP_UPLOAD_USER || 'root' }}
-          SEP_UPLOAD_ROOT: ${{ secrets.SEP_UPLOAD_ROOT || '/www/sep/downloads/sep-client/stable' }}
-          SEP_UPLOAD_SSH_KEY_BASE64: ${{ secrets.SEP_UPLOAD_SSH_KEY_BASE64 }}
-          SEP_UPLOAD_KNOWN_HOSTS: ${{ secrets.SEP_UPLOAD_KNOWN_HOSTS }}
-          SEP_UPLOAD_PORT: ${{ secrets.SEP_UPLOAD_PORT || '22' }}
-          SEP_RELEASE_WORK_ROOT: ${{ vars.SEP_RELEASE_WORK_ROOT || '/www/sep/.sep-client-releases' }}
-        run: node scripts/server-pull-release.mjs --publish "$SEP_PULL_ARTIFACT_ID" release-server-pull
-      - name: Upload client files and publish manifests last
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'ssh'
-        env:
-          SEP_UPLOAD_HOST: ${{ secrets.SEP_UPLOAD_HOST || '121.37.128.126' }}
-          SEP_UPLOAD_USER: ${{ secrets.SEP_UPLOAD_USER || 'root' }}
-          SEP_UPLOAD_ROOT: ${{ secrets.SEP_UPLOAD_ROOT || '/www/sep/downloads/sep-client/stable' }}
-          SEP_UPLOAD_SSH_KEY_BASE64: ${{ secrets.SEP_UPLOAD_SSH_KEY_BASE64 }}
-          SEP_UPLOAD_KNOWN_HOSTS: ${{ secrets.SEP_UPLOAD_KNOWN_HOSTS }}
-          SEP_UPLOAD_PORT: ${{ secrets.SEP_UPLOAD_PORT || '22' }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-        run: node scripts/upload-download-update.mjs release-source release-prepared stable
-      - name: Verify the public update feed
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'ssh'
-        run: node scripts/test-update-feed.mjs https://sep.longdaoec.com/sep-client/stable/ --require-all-platforms --timeout-ms 120000
