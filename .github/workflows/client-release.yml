@@ -1,35 +1,14 @@
 name: Yutong Client Release
 
 on:
-  push:
-    tags:
-      - 'yutong-v*'
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the verified bundle to the client download server
-        required: true
-        default: false
-        type: boolean
-      rebuild:
-        description: Republish the current stable version at new download URLs
-        default: false
-        type: boolean
-      transfer:
-        description: Server download (recommended), or manual SSH upload fallback
-        required: true
-        default: server-pull
-        type: choice
-        options:
-          - server-pull
-          - ssh
 
 permissions:
   contents: read
 
 concurrency:
-  group: yutong-client-stable-release
-  cancel-in-progress: false
+  group: yutong-client-stable-release-${{ github.actor }}
+  cancel-in-progress: true
 
 env:
   NODE_VERSION: '22'
@@ -44,9 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Validate same-version rebuild options
-        if: inputs.rebuild && (inputs.publish != true || inputs.transfer != 'server-pull')
-        run: exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -75,12 +51,6 @@ jobs:
           key: speech-v1-${{ runner.os }}-${{ hashFiles('resources/speech/sensevoice-int8/manifest.json') }}
       - name: Prepare pinned speech assets
         run: npm run speech:prepare
-      - name: Check release tag
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          expected="yutong-v$(node -p "require('./package.json').version")"
-          test "$GITHUB_REF_NAME" = "$expected"
       - run: npm run typecheck
       - run: npm run test:packaging
       - name: Verify script workbook delivery
@@ -89,33 +59,6 @@ jobs:
           --test-name-pattern="ordinary arrangement only within its existing workspace scope: workspace|scheduled Python script registers"
           electron/runtime/arrangement-executor.test.ts electron/runtime/scheduled-work-integration.test.ts
       - run: npm run test:updates
-
-  preflight:
-    needs: validate
-    if: github.event_name == 'push' || inputs.publish == true
-    runs-on: ubuntu-latest
-    environment: yutong-download-production
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check download server SSH access
-        env:
-          SEP_RELEASE_REBUILD: ${{ inputs.rebuild && 'true' || 'false' }}
-          SEP_UPLOAD_HOST: ${{ secrets.YUTONG_UPLOAD_HOST }}
-          SEP_UPLOAD_USER: ${{ secrets.YUTONG_UPLOAD_USER }}
-          SEP_UPLOAD_ROOT: ${{ secrets.YUTONG_UPLOAD_ROOT }}
-          SEP_UPLOAD_SSH_KEY_BASE64: ${{ secrets.YUTONG_UPLOAD_SSH_KEY_BASE64 }}
-          SEP_UPLOAD_KNOWN_HOSTS: ${{ secrets.YUTONG_UPLOAD_KNOWN_HOSTS }}
-          SEP_UPLOAD_PORT: ${{ secrets.YUTONG_UPLOAD_PORT || '22' }}
-          SEP_RELEASE_TRANSFER: ${{ inputs.transfer || 'server-pull' }}
-          SEP_RELEASE_WORK_ROOT: ${{ vars.YUTONG_RELEASE_WORK_ROOT || '/data/sep/.yutong-client-releases' }}
-        shell: bash
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          if [ "$SEP_RELEASE_TRANSFER" = ssh ]; then
-            node scripts/upload-download-update.mjs --preflight "$version"
-          else
-            node scripts/server-pull-release.mjs --preflight "$version"
-          fi
 
   cadgen-check:
     name: Preflight CAD wheels (linux-x64)
@@ -146,8 +89,8 @@ jobs:
 
   build-mac:
     name: Build macOS (${{ matrix.arch }})
-    needs: [validate, preflight, cadgen-check]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') && needs['cadgen-check'].result == 'success' }}
+    needs: [validate, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['cadgen-check'].result == 'success' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 90
     strategy:
@@ -373,8 +316,8 @@ jobs:
           retention-days: 14
 
   build-win:
-    needs: [validate, preflight, cadgen-check]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') && needs['cadgen-check'].result == 'success' }}
+    needs: [validate, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['cadgen-check'].result == 'success' }}
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -641,28 +584,20 @@ jobs:
           npx --no-install tsx --test electron/pi/sdk/client-privacy.test.ts
       - uses: actions/upload-artifact@v4
         with:
-          name: sep-client-linux
+          name: yutong-client-linux
           path: dist/local/stable/*.AppImage
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
-  publish:
+  package:
     permissions:
       contents: read
       actions: read
-    timeout-minutes: 60
-    env:
-      SEP_RELEASE_REBUILD: ${{ inputs.rebuild && 'true' || 'false' }}
-      SEP_RELEASE_TRANSFER: ${{ inputs.transfer || 'server-pull' }}
-    needs: [validate, preflight, build-mac, build-win]
-    if: >-
-      !cancelled() && needs.validate.result == 'success'
-      && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
-      && needs['build-mac'].result == 'success' && needs['build-win'].result == 'success'
+    timeout-minutes: 30
+    needs: [validate, build-mac, build-win]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['build-mac'].result == 'success' && needs['build-win'].result == 'success' }}
     runs-on: ubuntu-latest
-    environment:
-      name: ${{ (github.event_name == 'push' || inputs.publish == true) && 'yutong-download-production' || 'yutong-download-validation' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -705,8 +640,7 @@ jobs:
         run: node scripts/verify-connector-assets.mjs release-source
       - run: node scripts/verify-update-manifest.mjs release-source --require-all-platforms
       - run: node scripts/prepare-download-update.mjs release-source stable release-prepared
-      - name: Save verified bundle for packaging-only runs
-        if: github.event_name != 'push' && inputs.publish != true
+      - name: Save verified release bundle
         uses: actions/upload-artifact@v4
         with:
           name: yutong-client-release-${{ github.run_id }}
@@ -716,43 +650,3 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
-      - name: Prepare verified server download bundle
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'server-pull'
-        run: node scripts/server-pull-release.mjs --prepare release-source release-prepared release-server-pull
-      - name: Save verified server download bundle
-        id: server-pull-artifact
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'server-pull'
-        uses: actions/upload-artifact@v4
-        with:
-          name: yutong-client-server-pull-${{ github.run_id }}-${{ github.run_attempt }}
-          path: release-server-pull/
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 3
-      - name: Download and publish from the server
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'server-pull'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SEP_PULL_ARTIFACT_ID: ${{ steps.server-pull-artifact.outputs.artifact-id }}
-          SEP_UPLOAD_HOST: ${{ secrets.YUTONG_UPLOAD_HOST }}
-          SEP_UPLOAD_USER: ${{ secrets.YUTONG_UPLOAD_USER }}
-          SEP_UPLOAD_ROOT: ${{ secrets.YUTONG_UPLOAD_ROOT }}
-          SEP_UPLOAD_SSH_KEY_BASE64: ${{ secrets.YUTONG_UPLOAD_SSH_KEY_BASE64 }}
-          SEP_UPLOAD_KNOWN_HOSTS: ${{ secrets.YUTONG_UPLOAD_KNOWN_HOSTS }}
-          SEP_UPLOAD_PORT: ${{ secrets.YUTONG_UPLOAD_PORT || '22' }}
-          SEP_RELEASE_WORK_ROOT: ${{ vars.YUTONG_RELEASE_WORK_ROOT || '/data/sep/.yutong-client-releases' }}
-        run: node scripts/server-pull-release.mjs --publish "$SEP_PULL_ARTIFACT_ID" release-server-pull
-      - name: Upload client files and publish manifests last
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'ssh'
-        env:
-          SEP_UPLOAD_HOST: ${{ secrets.YUTONG_UPLOAD_HOST }}
-          SEP_UPLOAD_USER: ${{ secrets.YUTONG_UPLOAD_USER }}
-          SEP_UPLOAD_ROOT: ${{ secrets.YUTONG_UPLOAD_ROOT }}
-          SEP_UPLOAD_SSH_KEY_BASE64: ${{ secrets.YUTONG_UPLOAD_SSH_KEY_BASE64 }}
-          SEP_UPLOAD_KNOWN_HOSTS: ${{ secrets.YUTONG_UPLOAD_KNOWN_HOSTS }}
-          SEP_UPLOAD_PORT: ${{ secrets.YUTONG_UPLOAD_PORT || '22' }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-        run: node scripts/upload-download-update.mjs release-source release-prepared stable
-      - name: Verify the public update feed
-        if: (github.event_name == 'push' || inputs.publish == true) && env.SEP_RELEASE_TRANSFER == 'ssh'
-        run: node scripts/test-update-feed.mjs https://ai.yuutong.com/sep-client/stable/ --require-all-platforms --timeout-ms 120000

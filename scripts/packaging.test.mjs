@@ -29,68 +29,48 @@ test('release validates version notes before packaging and uses the same version
   assert.ok(readFileSync(resolve(root, 'release-notes', `${pkg.version}.md`), 'utf8').trim())
 })
 
-test('release assembles once and gates production access and upload for each run mode', () => {
+test('release workflow only builds verified artifacts and never publishes or deploys', () => {
   const workflow = yaml.load(readFileSync(resolve(root, '.github/workflows/client-release.yml'), 'utf8'))
   assert.equal(workflow.jobs.assemble, undefined)
-  const job = workflow.jobs.publish
-  assert.deepEqual(job.needs, ['validate', 'preflight', 'build-mac', 'build-win'])
+  assert.equal(workflow.jobs.publish, undefined)
+  assert.equal(workflow.jobs.preflight, undefined)
+  assert.equal(workflow.on.workflow_dispatch, null)
+  const job = workflow.jobs.package
+  assert.equal(job.environment, undefined)
+  assert.deepEqual(job.needs, ['validate', 'build-mac', 'build-win'])
   const steps = job.steps
   assert.deepEqual(steps.filter(step => step.uses === 'actions/download-artifact@v4').map(step => [step.with.name, step.with.path]), [
     ['yutong-client-mac-arm64', 'release-mac-arm64'], ['yutong-client-mac-x64', 'release-mac-x64'], ['yutong-client-win', 'release-win'],
   ])
   const mergeIndex = steps.findIndex(step => step.run === 'node scripts/merge-mac-update-manifests.mjs release-mac-arm64/latest-mac.yml release-mac-x64/latest-mac.yml release-source/latest-mac.yml')
-  const uploadIndex = steps.findIndex(step => step.name === 'Upload client files and publish manifests last')
   const prepareIndex = steps.findIndex(step => step.run === 'node scripts/prepare-download-update.mjs release-source stable release-prepared')
   assert.ok(mergeIndex >= 0 && mergeIndex < prepareIndex)
-  assert.ok(prepareIndex >= 0 && prepareIndex < uploadIndex)
   for (const command of ['node scripts/verify-connector-assets.mjs release-source', 'node scripts/verify-update-manifest.mjs release-source --require-all-platforms']) {
     const index = steps.findIndex(step => step.run === command)
     assert.ok(index > mergeIndex && index < prepareIndex)
     assert.equal(steps[index].if, undefined)
   }
-  assert.equal(steps[uploadIndex].run, 'node scripts/upload-download-update.mjs release-source release-prepared stable')
-  const archive = steps.find(step => step.with?.name === 'yutong-client-release-${{ github.run_id }}')
-  const pullArchive = steps.find(step => step.id === 'server-pull-artifact')
-  const pull = steps.find(step => step.name === 'Download and publish from the server')
-  const publicCheck = steps.find(step => step.name === 'Verify the public update feed')
-  assert.ok(steps.indexOf(publicCheck) > uploadIndex)
-  assert.equal(steps.filter(step => step.uses === 'actions/upload-artifact@v4').length, 2)
-  assert.equal(pullArchive.with['compression-level'], 0)
-  assert.equal(pullArchive.with['retention-days'], 3)
-  assert.equal(pullArchive.with.path, 'release-server-pull/')
-  assert.equal(pullArchive.with.name, 'yutong-client-server-pull-${{ github.run_id }}-${{ github.run_attempt }}')
-  assert.ok(steps.indexOf(pullArchive) < steps.indexOf(pull))
-  assert.equal(pull.env.GH_TOKEN, '${{ github.token }}')
-  assert.equal(pull.env.SEP_PULL_ARTIFACT_ID, '${{ steps.server-pull-artifact.outputs.artifact-id }}')
-  assert.equal(job.permissions['actions'], 'read')
-  assert.equal(workflow.on.workflow_dispatch.inputs.transfer.default, 'server-pull')
-  assert.deepEqual(workflow.on.workflow_dispatch.inputs.transfer.options, ['server-pull', 'ssh'])
-  for (const [event, publish, expected, preflight, transfer] of [
-    ['push', undefined, true, 'success', undefined], ['workflow_dispatch', true, true, 'success', 'server-pull'],
-    ['workflow_dispatch', true, true, 'success', 'ssh'], ['workflow_dispatch', false, false, 'skipped', 'server-pull'],
-  ]) {
-    const context = { github: { event_name: event }, inputs: { publish, transfer }, cancelled: () => false,
-      env: { SEP_RELEASE_TRANSFER: transfer || 'server-pull' },
-      needs: Object.fromEntries(job.needs.map(name => [name, { result: name === 'preflight' ? preflight : 'success' }])) }
-    const evaluate = value => runInNewContext(value.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context, { timeout: 1000 })
-    assert.equal(evaluate(job.if), true)
-    assert.equal(evaluate(job.environment.name), expected ? 'yutong-download-production' : 'yutong-download-validation')
-    assert.equal(evaluate(steps[uploadIndex].if), expected && transfer === 'ssh')
-    assert.equal(evaluate(publicCheck.if), expected && transfer === 'ssh')
-    assert.equal(evaluate(pullArchive.if), expected && transfer !== 'ssh')
-    assert.equal(evaluate(pull.if), expected && transfer !== 'ssh')
-    assert.equal(evaluate(archive.if), !expected)
-    for (const dependency of job.needs) {
-      for (const result of ['failure', 'cancelled']) {
-        const previous = context.needs[dependency].result
-        context.needs[dependency].result = result
-        assert.equal(evaluate(job.if), false, `${event}: ${dependency} ${result} must block release`)
-        context.needs[dependency].result = previous
-      }
+  const archive = steps.find(step => step.uses === 'actions/upload-artifact@v4')
+  assert.equal(steps.filter(step => step.uses === 'actions/upload-artifact@v4').length, 1)
+  assert.equal(steps.indexOf(archive), steps.length - 1)
+  assert.equal(archive.with.name, 'yutong-client-release-${{ github.run_id }}')
+  assert.deepEqual(archive.with.path.trim().split(/\r?\n/), ['release-source', 'release-prepared'])
+  assert.equal(archive.with['compression-level'], 0)
+  assert.equal(archive.with['if-no-files-found'], 'error')
+  for (const step of steps) assert.doesNotMatch(step.run ?? '', /upload-download-update|test-update-feed|server-pull/)
+  const context = { cancelled: () => false, needs: Object.fromEntries(job.needs.map(name => [name, { result: 'success' }])) }
+  const evaluate = value => runInNewContext(value.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context, { timeout: 1000 })
+  assert.equal(evaluate(job.if), true)
+  for (const dependency of job.needs) {
+    for (const result of ['failure', 'cancelled', 'skipped']) {
+      const previous = context.needs[dependency].result
+      context.needs[dependency].result = result
+      assert.equal(evaluate(job.if), false, `${dependency} ${result} must block packaging`)
+      context.needs[dependency].result = previous
     }
-    context.cancelled = () => true
-    assert.equal(evaluate(job.if), false, `${event}: a cancelled run must block release`)
   }
+  context.cancelled = () => true
+  assert.equal(evaluate(job.if), false)
 })
 
 test('platform artifacts contain only downloadable release files without recompressing installers', () => {
@@ -104,7 +84,7 @@ test('platform artifacts contain only downloadable release files without recompr
     assert.equal(step.with['if-no-files-found'], 'error')
     assert.deepEqual(step.with.path.trim().split(/\r?\n/), patterns.map(pattern => `dist/local/stable/${pattern}`))
   }
-  assert.equal(workflow.jobs.publish.steps.find(step => step.uses === 'actions/upload-artifact@v4').with['compression-level'], 0)
+  assert.equal(workflow.jobs.package.steps.find(step => step.uses === 'actions/upload-artifact@v4').with['compression-level'], 0)
 })
 
 test('Electron download caches restore before npm installation and remain isolated by platform and lockfile', () => {
@@ -112,7 +92,7 @@ test('Electron download caches restore before npm installation and remain isolat
   assert.equal(workflow.env.ELECTRON_CACHE, '${{ github.workspace }}/.cache/electron')
   assert.equal(workflow.env.electron_config_cache, workflow.env.ELECTRON_CACHE)
   assert.equal(workflow.env.ELECTRON_BUILDER_CACHE, '${{ github.workspace }}/.cache/electron-builder')
-  for (const job of ['validate', 'build-mac', 'build-win', 'publish']) {
+  for (const job of ['validate', 'build-mac', 'build-win', 'package']) {
     const steps = workflow.jobs[job].steps
     const cacheIndex = steps.findIndex(step => step.uses === 'actions/cache@v4' && step.with.key.startsWith('electron-downloads-'))
     const installIndex = steps.findIndex(step => step.run?.includes('npm ci'))
@@ -165,10 +145,17 @@ test('Windows install shell allows Node children to extract the pinned DingTalk 
   assert.equal(readFileSync(resolve(executable, 'dws.exe')).subarray(0, 2).toString(), 'MZ')
 })
 
-test('release workflow allows 120 seconds per public artifact verification', () => {
-  const workflow = yaml.load(readFileSync(resolve(root, '.github/workflows/client-release.yml'), 'utf8'))
-  const step = workflow.jobs.publish.steps.find(step => step.name === 'Verify the public update feed')
-  assert.equal(step.run, 'node scripts/test-update-feed.mjs https://ai.yuutong.com/sep-client/stable/ --require-all-platforms --timeout-ms 120000')
+test('release workflow is dispatch-only and contains no publishing or deployment steps', () => {
+  const source = readFileSync(resolve(root, '.github/workflows/client-release.yml'), 'utf8')
+  const workflow = yaml.load(source)
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch'])
+  assert.equal(workflow.on.workflow_dispatch, null)
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    assert.equal(job.environment, undefined, `${name} must not use a deployment environment`)
+  }
+  for (const forbidden of ['upload-download-update.mjs', 'test-update-feed.mjs', 'server-pull', 'yutong-download-production', 'yutong-download-validation', 'SEP_RELEASE_TRANSFER', 'YUTONG_UPLOAD_']) {
+    assert.ok(!source.includes(forbidden), `workflow must not reference ${forbidden}`)
+  }
 })
 
 test('release workflow builds macOS architectures in parallel without rebuilding the other architecture', () => {
@@ -178,7 +165,7 @@ test('release workflow builds macOS architectures in parallel without rebuilding
   assert.deepEqual(job.strategy.matrix.arch, ['arm64', 'x64'])
   assert.equal(job.strategy['max-parallel'], 2)
   assert.equal(job.strategy['fail-fast'], false)
-  assert.deepEqual(job.needs, ['validate', 'preflight', 'cadgen-check'])
+  assert.deepEqual(job.needs, ['validate', 'cadgen-check'])
   const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
   const config = createBuilderConfig(pkg.build, 'stable')
   assert.match(pkg.scripts['package:ci:stable:mac'], /--mac$/)
