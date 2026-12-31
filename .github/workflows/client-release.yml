@@ -33,13 +33,16 @@ concurrency:
 
 env:
   NODE_VERSION: '22'
+  PYTHON_VERSION: '3.12'
   ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
   electron_config_cache: ${{ github.workspace }}/.cache/electron
   ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/electron-builder
+  PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Validate same-version rebuild options
         if: inputs.rebuild && (inputs.publish != true || inputs.transfer != 'server-pull')
@@ -51,6 +54,7 @@ jobs:
           cache: npm
       - name: Cache Electron downloads
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             ${{ env.ELECTRON_CACHE }}
@@ -63,6 +67,7 @@ jobs:
         run: npm run release:notes:check
       - name: Cache pinned speech assets
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             resources/speech/sensevoice-int8/model.int8.onnx
@@ -112,11 +117,39 @@ jobs:
             node scripts/server-pull-release.mjs --preflight "$version"
           fi
 
+  cadgen-check:
+    name: Preflight CAD wheels (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install script dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify Linux CAD dependency resolution
+        shell: bash
+        run: |
+          if node scripts/cadgen-assets.mjs; then exit 0; fi
+          echo "CAD dependency preflight failed; retrying once" >&2
+          node scripts/cadgen-assets.mjs
+
   build-mac:
     name: Build macOS (${{ matrix.arch }})
-    needs: [validate, preflight]
-    if: always() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
+    needs: [validate, preflight, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') && needs['cadgen-check'].result == 'success' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-15-intel' }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -134,6 +167,7 @@ jobs:
           xcode-version: '^26'
       - name: Cache Electron downloads
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             ${{ env.ELECTRON_CACHE }}
@@ -142,6 +176,49 @@ jobs:
           restore-keys: |
             electron-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
       - run: npm ci --include=optional
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.arch }}
+      - name: Cache pip wheels (privacy NER and CAD)
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache bundled privacy NER build
+        id: ner-cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            resources/privacy-ner/staged/*/model/**
+            resources/privacy-ner/staged/*/notices/**
+            resources/privacy-ner/staged/*/runtime/**
+          key: ner-stage-v2-${{ runner.os }}-${{ runner.arch }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('resources/privacy-ner/worker.py', 'scripts/privacy-ner-packaging.mjs') }}
+      - name: Validate restored privacy NER build
+        id: ner-restored
+        if: steps.ner-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          target="$(node -p 'process.platform + "-" + process.arch')"
+          if node scripts/privacy-ner-packaging.mjs --verify "resources/privacy-ner/staged/$target"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/privacy-ner/staged/$target"
+          fi
+      - name: Build bundled offline privacy NER
+        if: steps.ner-cache.outputs.cache-hit != 'true' || steps.ner-restored.outputs.valid != 'true'
+        shell: bash
+        env:
+          SEP_NER_BUILD_PYTHON: python
+        run: |
+          if npm run privacy:ner:prepare; then exit 0; fi
+          echo "privacy NER preparation failed; retrying once" >&2
+          npm run privacy:ner:prepare
       - name: Verify locked macOS speech runtime
         env:
           TARGET_ARCH: ${{ matrix.arch }}
@@ -154,6 +231,7 @@ jobs:
         run: npm run test:html-preview:electron
       - name: Cache pinned speech assets
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             resources/speech/sensevoice-int8/model.int8.onnx
@@ -163,6 +241,7 @@ jobs:
         run: npm run speech:prepare
       - name: Cache pinned OfficeCLI assets
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: resources/office/officecli-mac-${{ matrix.arch }}
           key: officecli-v2-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('resources/office/manifest.json') }}
@@ -172,19 +251,30 @@ jobs:
         run: |
           test -x "resources/office/officecli-mac-${{ matrix.arch }}"
           node --test --test-name-pattern="macOS ${{ matrix.arch }} signing preserves Office integrity" scripts/office-assets.test.mjs
+      - name: Cache pinned FFmpeg build (macOS)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: resources/local-media/mac-${{ matrix.arch }}
+          key: local-media-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('resources/local-media/source.json', 'scripts/build-local-media-mac.sh', 'scripts/build-local-media-lame.sh') }}
+      - name: Validate restored FFmpeg build (macOS)
+        id: ffmpeg-restored
+        if: steps.ffmpeg-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          if node --input-type=module -e "import { beforeLocalMediaPack } from './scripts/local-media-assets.mjs'; await beforeLocalMediaPack({ electronPlatformName: 'darwin', arch: ${{ matrix.arch == 'arm64' && 3 || 1 }}, packager: { projectDir: process.cwd() } })"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/local-media/mac-${{ matrix.arch }}"
+          fi
       - name: Build pinned FFmpeg for macOS
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true' || steps.ffmpeg-restored.outputs.valid != 'true'
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           FFMPEG_BUILD_JOBS: 3
         run: bash scripts/build-local-media-mac.sh "$TARGET_ARCH"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: ${{ matrix.arch }}
-      - name: Build bundled offline privacy NER
-        env:
-          SEP_NER_BUILD_PYTHON: python
-        run: npm run privacy:ner:prepare
       - run: npm run package:ci:stable:mac -- dmg zip --${{ matrix.arch }}
       - name: Export and read back a PDF from the packaged application
         shell: bash
@@ -283,9 +373,10 @@ jobs:
           retention-days: 14
 
   build-win:
-    needs: [validate, preflight]
-    if: always() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
+    needs: [validate, preflight, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') && needs['cadgen-check'].result == 'success' }}
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -294,6 +385,7 @@ jobs:
           cache: npm
       - name: Cache Electron downloads
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             ${{ env.ELECTRON_CACHE }}
@@ -307,10 +399,54 @@ jobs:
         run: |
           set "PSModulePath="
           npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+      - name: Cache pip wheels (privacy NER and CAD)
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache bundled privacy NER build
+        id: ner-cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            resources/privacy-ner/staged/*/model/**
+            resources/privacy-ner/staged/*/notices/**
+            resources/privacy-ner/staged/*/runtime/**
+          key: ner-stage-v2-${{ runner.os }}-${{ runner.arch }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('resources/privacy-ner/worker.py', 'scripts/privacy-ner-packaging.mjs') }}
+      - name: Validate restored privacy NER build
+        id: ner-restored
+        if: steps.ner-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          target="$(node -p 'process.platform + "-" + process.arch')"
+          if node scripts/privacy-ner-packaging.mjs --verify "resources/privacy-ner/staged/$target"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/privacy-ner/staged/$target"
+          fi
+      - name: Build bundled offline privacy NER
+        if: steps.ner-cache.outputs.cache-hit != 'true' || steps.ner-restored.outputs.valid != 'true'
+        shell: bash
+        env:
+          SEP_NER_BUILD_PYTHON: python
+        run: |
+          if npm run privacy:ner:prepare; then exit 0; fi
+          echo "privacy NER preparation failed; retrying once" >&2
+          npm run privacy:ner:prepare
       - name: Exercise static HTML preview in Electron (Windows)
         run: npm run test:html-preview:electron
       - name: Cache pinned speech assets
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             resources/speech/sensevoice-int8/model.int8.onnx
@@ -320,6 +456,7 @@ jobs:
         run: npm run speech:prepare
       - name: Cache pinned OfficeCLI assets
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: resources/office/officecli-win-x64.exe
           key: officecli-v1-${{ runner.os }}-${{ hashFiles('resources/office/manifest.json') }}
@@ -339,7 +476,26 @@ jobs:
             $installed = Install-WindowsFeature Server-Media-Foundation
             if (-not $installed.Success -or $installed.RestartNeeded -eq 'Yes') { throw 'Media Foundation is not available for FFmpeg verification' }
           }
+      - name: Cache pinned FFmpeg build (Windows)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: resources/local-media/win-x64
+          key: local-media-v1-${{ runner.os }}-x64-${{ hashFiles('resources/local-media/source.json', 'scripts/build-local-media-win.sh', 'scripts/build-local-media-lame.sh') }}
+      - name: Validate restored FFmpeg build (Windows)
+        id: ffmpeg-restored
+        if: steps.ffmpeg-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          if node --input-type=module -e "import { beforeLocalMediaPack } from './scripts/local-media-assets.mjs'; await beforeLocalMediaPack({ electronPlatformName: 'win32', arch: 1, packager: { projectDir: process.cwd() } })"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/local-media/win-x64"
+          fi
       - name: Build pinned FFmpeg for Windows
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true' || steps.ffmpeg-restored.outputs.valid != 'true'
         shell: msys2 {0}
         run: bash scripts/build-local-media-win.sh
       - name: Exercise the Windows FFmpeg binaries before packaging
@@ -348,12 +504,6 @@ jobs:
         run: npx --no-install tsx --test electron/runtime/local-media-runtime.test.ts
       - name: Check bundled Bash corresponding sources
         run: node scripts/bash-runtime-packaging.mjs --check-sources
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: x64
-      - name: Build bundled offline privacy NER
-        run: npm run privacy:ner:prepare
       - run: npm run package:ci:stable:win
       - run: npm run privacy:ner:verify -- dist/local/stable/win-unpacked/resources/privacy-ner
       - name: Verify Windows NER masking and restoration
@@ -402,9 +552,10 @@ jobs:
           retention-days: 14
 
   build-linux:
-    needs: validate
+    needs: [validate, cadgen-check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs['cadgen-check'].result == 'success' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -413,15 +564,64 @@ jobs:
           cache: npm
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ env.PYTHON_VERSION }}
           architecture: x64
+      - name: Cache pip wheels (privacy NER and CAD)
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
       - run: npm ci
+      - name: Cache pinned speech assets
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            resources/speech/sensevoice-int8/model.int8.onnx
+            resources/speech/sensevoice-int8/tokens.txt
+          key: speech-v1-${{ runner.os }}-${{ hashFiles('resources/speech/sensevoice-int8/manifest.json') }}
       - run: npm run speech:prepare
+      - name: Cache pinned OfficeCLI assets
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: resources/office/officecli-linux-x64
+          key: officecli-v1-${{ runner.os }}-${{ hashFiles('resources/office/manifest.json') }}
       - run: npm run office:prepare -- linux x64
+      - name: Cache bundled privacy NER build
+        id: ner-cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            resources/privacy-ner/staged/*/model/**
+            resources/privacy-ner/staged/*/notices/**
+            resources/privacy-ner/staged/*/runtime/**
+          key: ner-stage-v2-${{ runner.os }}-${{ runner.arch }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('resources/privacy-ner/worker.py', 'scripts/privacy-ner-packaging.mjs') }}
+      - name: Validate restored privacy NER build
+        id: ner-restored
+        if: steps.ner-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          target="$(node -p 'process.platform + "-" + process.arch')"
+          if node scripts/privacy-ner-packaging.mjs --verify "resources/privacy-ner/staged/$target"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/privacy-ner/staged/$target"
+          fi
       - name: Build bundled offline privacy NER
+        if: steps.ner-cache.outputs.cache-hit != 'true' || steps.ner-restored.outputs.valid != 'true'
+        shell: bash
         env:
           SEP_NER_BUILD_PYTHON: python
-        run: npm run privacy:ner:prepare
+        run: |
+          if npm run privacy:ner:prepare; then exit 0; fi
+          echo "privacy NER preparation failed; retrying once" >&2
+          npm run privacy:ner:prepare
       - run: npm run package:ci:stable:linux
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -457,7 +657,7 @@ jobs:
       SEP_RELEASE_TRANSFER: ${{ inputs.transfer || 'server-pull' }}
     needs: [validate, preflight, build-mac, build-win]
     if: >-
-      always() && needs.validate.result == 'success'
+      !cancelled() && needs.validate.result == 'success'
       && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped')
       && needs['build-mac'].result == 'success' && needs['build-win'].result == 'success'
     runs-on: ubuntu-latest
@@ -471,6 +671,7 @@ jobs:
           cache: npm
       - name: Cache Electron downloads
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: |
             ${{ env.ELECTRON_CACHE }}

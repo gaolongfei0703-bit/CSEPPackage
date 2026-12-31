@@ -69,7 +69,7 @@ test('release assembles once and gates production access and upload for each run
     ['push', undefined, true, 'success', undefined], ['workflow_dispatch', true, true, 'success', 'server-pull'],
     ['workflow_dispatch', true, true, 'success', 'ssh'], ['workflow_dispatch', false, false, 'skipped', 'server-pull'],
   ]) {
-    const context = { github: { event_name: event }, inputs: { publish, transfer }, always: () => true,
+    const context = { github: { event_name: event }, inputs: { publish, transfer }, cancelled: () => false,
       env: { SEP_RELEASE_TRANSFER: transfer || 'server-pull' },
       needs: Object.fromEntries(job.needs.map(name => [name, { result: name === 'preflight' ? preflight : 'success' }])) }
     const evaluate = value => runInNewContext(value.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), context, { timeout: 1000 })
@@ -88,6 +88,8 @@ test('release assembles once and gates production access and upload for each run
         context.needs[dependency].result = previous
       }
     }
+    context.cancelled = () => true
+    assert.equal(evaluate(job.if), false, `${event}: a cancelled run must block release`)
   }
 })
 
@@ -176,7 +178,7 @@ test('release workflow builds macOS architectures in parallel without rebuilding
   assert.deepEqual(job.strategy.matrix.arch, ['arm64', 'x64'])
   assert.equal(job.strategy['max-parallel'], 2)
   assert.equal(job.strategy['fail-fast'], false)
-  assert.deepEqual(job.needs, ['validate', 'preflight'])
+  assert.deepEqual(job.needs, ['validate', 'preflight', 'cadgen-check'])
   const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
   const config = createBuilderConfig(pkg.build, 'stable')
   assert.match(pkg.scripts['package:ci:stable:mac'], /--mac$/)
@@ -238,7 +240,7 @@ test('desktop builds stage bundled NER before packaging and verify the packaged 
   const workflow = yaml.load(readFileSync(resolve(root, '.github/workflows/client-release.yml'), 'utf8'))
   for (const job of ['build-win', 'build-mac', 'build-linux']) {
     const steps = workflow.jobs[job].steps
-    const prepare = steps.findIndex(step => step.run === 'npm run privacy:ner:prepare')
+    const prepare = steps.findIndex(step => step.name === 'Build bundled offline privacy NER')
     const pack = steps.findIndex(step => step.run?.startsWith('npm run package:ci:stable:'))
     const verify = steps.findIndex(step => step.run?.includes('SEP_TEST_BUNDLED_NER_DIR') || step.env?.SEP_TEST_BUNDLED_NER_DIR)
     const upload = steps.findIndex(step => step.uses === 'actions/upload-artifact@v4')
