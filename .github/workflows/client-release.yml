@@ -15,6 +15,7 @@ env:
   ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
   electron_config_cache: ${{ github.workspace }}/.cache/electron
   ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/electron-builder
+  PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
 
 jobs:
   validate:
@@ -65,6 +66,13 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Install script dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify Linux CAD dependency resolution
@@ -105,7 +113,36 @@ jobs:
         with:
           python-version: '3.12'
           architecture: ${{ matrix.arch }}
+      - name: Cache pip wheels (privacy NER and CAD)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache bundled privacy NER build
+        id: ner-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/privacy-ner/staged/*/model/**
+            resources/privacy-ner/staged/*/notices/**
+            resources/privacy-ner/staged/*/runtime/**
+          key: ner-stage-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('resources/privacy-ner/worker.py', 'scripts/privacy-ner-packaging.mjs') }}
+      - name: Validate restored privacy NER build
+        id: ner-restored
+        if: steps.ner-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          target="$(node -p 'process.platform + "-" + process.arch')"
+          if node scripts/privacy-ner-packaging.mjs --verify "resources/privacy-ner/staged/$target"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/privacy-ner/staged/$target"
+          fi
       - name: Build bundled offline privacy NER
+        if: steps.ner-cache.outputs.cache-hit != 'true' || steps.ner-restored.outputs.valid != 'true'
         env:
           SEP_NER_BUILD_PYTHON: python
         run: npm run privacy:ner:prepare
@@ -278,7 +315,36 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Cache pip wheels (privacy NER and CAD)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache bundled privacy NER build
+        id: ner-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/privacy-ner/staged/*/model/**
+            resources/privacy-ner/staged/*/notices/**
+            resources/privacy-ner/staged/*/runtime/**
+          key: ner-stage-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('resources/privacy-ner/worker.py', 'scripts/privacy-ner-packaging.mjs') }}
+      - name: Validate restored privacy NER build
+        id: ner-restored
+        if: steps.ner-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          target="$(node -p 'process.platform + "-" + process.arch')"
+          if node scripts/privacy-ner-packaging.mjs --verify "resources/privacy-ner/staged/$target"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/privacy-ner/staged/$target"
+          fi
       - name: Build bundled offline privacy NER
+        if: steps.ner-cache.outputs.cache-hit != 'true' || steps.ner-restored.outputs.valid != 'true'
         run: npm run privacy:ner:prepare
       - name: Exercise static HTML preview in Electron (Windows)
         run: npm run test:html-preview:electron
@@ -390,10 +456,51 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Cache pip wheels (privacy NER and CAD)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PIP_CACHE_DIR }}
+          key: pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/cadgen-assets.mjs', 'scripts/cadgen-uv-assets.mjs', 'scripts/privacy-ner-packaging.mjs') }}
+          restore-keys: |
+            pip-wheels-v1-${{ runner.os }}-${{ runner.arch }}-
       - run: npm ci
+      - name: Cache pinned speech assets
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/speech/sensevoice-int8/model.int8.onnx
+            resources/speech/sensevoice-int8/tokens.txt
+          key: speech-v1-${{ runner.os }}-${{ hashFiles('resources/speech/sensevoice-int8/manifest.json') }}
       - run: npm run speech:prepare
+      - name: Cache pinned OfficeCLI assets
+        uses: actions/cache@v4
+        with:
+          path: resources/office/officecli-linux-x64
+          key: officecli-v1-${{ runner.os }}-${{ hashFiles('resources/office/manifest.json') }}
       - run: npm run office:prepare -- linux x64
+      - name: Cache bundled privacy NER build
+        id: ner-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            resources/privacy-ner/staged/*/model/**
+            resources/privacy-ner/staged/*/notices/**
+            resources/privacy-ner/staged/*/runtime/**
+          key: ner-stage-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('resources/privacy-ner/worker.py', 'scripts/privacy-ner-packaging.mjs') }}
+      - name: Validate restored privacy NER build
+        id: ner-restored
+        if: steps.ner-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          target="$(node -p 'process.platform + "-" + process.arch')"
+          if node scripts/privacy-ner-packaging.mjs --verify "resources/privacy-ner/staged/$target"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf "resources/privacy-ner/staged/$target"
+          fi
       - name: Build bundled offline privacy NER
+        if: steps.ner-cache.outputs.cache-hit != 'true' || steps.ner-restored.outputs.valid != 'true'
         env:
           SEP_NER_BUILD_PYTHON: python
         run: npm run privacy:ner:prepare
