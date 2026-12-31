@@ -3,7 +3,7 @@ import * as assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { bundledPythonExecutable, PYTHON_CODE_LIMIT, runPython } from './python-runtime'
+import { bundledPythonExecutable, PYTHON_CODE_LIMIT, runPython, runPythonProcess } from './python-runtime'
 
 test('Python runner refuses relative interpreters, oversized scripts, NUL and pre-cancelled calls', async () => {
   const absolutePath = join(tmpdir(), 'unused-python')
@@ -12,6 +12,42 @@ test('Python runner refuses relative interpreters, oversized scripts, NUL and pr
   await assert.rejects(runPython(absolutePath, 'pass\0'), /Invalid Python input/)
   await assert.rejects(runPython(absolutePath, 'pass', AbortSignal.abort()), { name: 'AbortError' })
   await assert.rejects(runPython(absolutePath, 'pass', undefined, { outputs: ['../outside.txt'] }), /Invalid Python input/)
+})
+
+test('Python process runner invokes onStart only after spawn and cancels running processes deterministically', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'csep-python-process-test-'))
+  try {
+    let preAbortedStart = false
+    await assert.rejects(
+      runPythonProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        cwd: root, env: {}, signal: AbortSignal.abort(), timeoutMs: 5_000, onStart: () => { preAbortedStart = true },
+      }),
+      { name: 'AbortError' },
+    )
+    assert.equal(preAbortedStart, false)
+
+    const controller = new AbortController()
+    let started = false
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const result = await runPythonProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        cwd: root,
+        env: {},
+        signal: controller.signal,
+        timeoutMs: 5_000,
+        onStart: () => {
+          started = true
+          cancelTimer = setTimeout(() => controller.abort(), 50)
+        },
+      })
+      assert.equal(started, true)
+      assert.equal(result.status, 'cancelled')
+    } finally {
+      clearTimeout(cancelTimer)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 const native = bundledPythonExecutable()
@@ -31,9 +67,15 @@ test('bundled Python reports exit, bounded UTF-8 output, cancellation and timeou
   assert.equal(exhausted.wasiFailure, 'EXECUTION_BUDGET_EXCEEDED', exhausted.stderr)
   assert.notEqual(exhausted.exitCode, 0)
   const controller = new AbortController()
-  const pending = runPython(native, 'while True: pass', controller.signal)
-  setTimeout(() => controller.abort(), 100)
-  assert.equal((await pending).status, 'cancelled')
+  let cancelTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const cancelled = await runPython(native, 'while True: pass', controller.signal, {
+      onStart: () => { cancelTimer = setTimeout(() => controller.abort(), 100) },
+    })
+    assert.equal(cancelled.status, 'cancelled')
+  } finally {
+    clearTimeout(cancelTimer)
+  }
 })
 
 test('bundled Python sees copies only and cannot read or write a host file outside the sandbox', { skip: !process.env.SEP_PYTHON_DEV_RESOURCES }, async () => {

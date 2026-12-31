@@ -105,6 +105,7 @@ export async function runPython(executable: string, code: string, signal?: Abort
     visitOutputs?: (root: string) => Promise<void>
     binaryOutput?: string
     timeoutMs?: number
+    onStart?: () => void
   } = {},
 ): Promise<PythonResult & { files: Map<string, Buffer>; binaryFile?: Buffer }> {
   signal?.throwIfAborted()
@@ -131,7 +132,7 @@ export async function runPython(executable: string, code: string, signal?: Abort
       await copyScriptInputDirectory(directory, join(work, 'inputs', name), account, signal)
     }
     signal?.throwIfAborted()
-    const result = await executePython(executable, root, work, lib, code, signal, options.timeoutMs ?? PYTHON_TIMEOUT_SECONDS * 1_000)
+    const result = await executePython(executable, root, work, lib, code, signal, options.timeoutMs ?? PYTHON_TIMEOUT_SECONDS * 1_000, options.onStart)
     const failure = wasiFailure(result)
     const files = new Map<string, Buffer>()
     let binaryFile: Buffer | undefined
@@ -155,7 +156,7 @@ export async function runPython(executable: string, code: string, signal?: Abort
 }
 
 async function executePython(executable: string, cwd: string, work: string, lib: string, code: string, signal: AbortSignal | undefined,
-  timeoutMs: number): Promise<PythonResult> {
+  timeoutMs: number, onStart?: () => void): Promise<PythonResult> {
   // libuv supplies PATH on Windows when the key is omitted.
   const env: NodeJS.ProcessEnv = { PATH: '', TEMP: cwd, TMP: cwd, TMPDIR: cwd }
   if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot ?? 'C:\\Windows'
@@ -163,13 +164,13 @@ async function executePython(executable: string, cwd: string, work: string, lib:
     '-S', 'inherit-env=n,inherit-network=n,tcp=n,udp=n,allow-ip-name-lookup=n,threads=n,http=n,hostcall-fuel=67108864,max-resources=128',
     '-W', 'max-memory-size=134217728,fuel=5000000000', '--dir', `${lib}::/usr/local/lib`, '--dir', `${work}::.`,
     '--argv0', '/python.wasm', join(dirname(executable), 'python.wasm'), '-I', '-S', '-B', '-X', 'utf8', '-'],
-  { cwd, env, signal, timeoutMs, input: code })
+  { cwd, env, signal, timeoutMs, input: code, onStart })
 }
 
 export async function runPythonProcess(executable: string, args: string[], options: {
-  cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs: number; input?: string
+  cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs: number; input?: string; onStart?: () => void
 }): Promise<PythonResult> {
-  const { cwd, env, signal, timeoutMs, input } = options
+  const { cwd, env, signal, timeoutMs, input, onStart } = options
   signal?.throwIfAborted()
   const child = spawn(executable, args, {
     cwd, env, shell: false, windowsHide: true, detached: process.platform !== 'win32',
@@ -214,6 +215,7 @@ export async function runPythonProcess(executable: string, args: string[], optio
       signal?.addEventListener('abort', abort, { once: true })
       if (signal?.aborted) abort()
       child.stdin?.end(input ?? '', 'utf8')
+      if (onStart) child.once('spawn', () => { if (status === 'finished') onStart() })
     })
     clearInterval(watchdog)
     monitor.abort()
